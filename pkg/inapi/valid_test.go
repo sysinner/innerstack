@@ -14,7 +14,10 @@
 
 package inapi
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestDNSNameValid(t *testing.T) {
 	tests := []struct {
@@ -109,6 +112,61 @@ func TestSemverValid(t *testing.T) {
 			err := SemverValid(tt.input)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("SemverValid(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestDeployActionValid(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		// valid cases: empty means "no action requested"
+		{"empty action", "", false},
+		{"start", OpActionStart, false},
+		{"stop", OpActionStop, false},
+		{"destroy", OpActionDestroy, false},
+		{"restart", OpActionRestart, false},
+
+		// invalid cases
+		{"soft delete is not a deploy action", OpActionDelete, true},
+		{"pause", "pause", true},
+		{"uppercase", "Start", true},
+		{"typo", "star", true},
+		{"with spaces", " start", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := DeployActionValid(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("DeployActionValid(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateTaskScript(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{"empty script", "", false},
+		{"small script", "echo hello", false},
+		{"exact max boundary", strings.Repeat("a", AppTaskScriptMaxLen), false},
+		{"one over max", strings.Repeat("a", AppTaskScriptMaxLen+1), true},
+		{"far over max", strings.Repeat("a", AppTaskScriptMaxLen*2), true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateTaskScript(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateTaskScript(len %d) error = %v, wantErr %v",
+					len(tt.input), err, tt.wantErr)
 			}
 		})
 	}

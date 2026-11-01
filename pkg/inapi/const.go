@@ -58,6 +58,14 @@ const (
 	AppReplicaCapMax uint32 = 128
 )
 
+// AppTaskScriptMaxLen bounds, in bytes, the script of an AppSpecTask. The
+// raw script is checked at deploy time (zonelet and CLI); the rendered
+// script is re-checked by the Go inagent, since template expansion can
+// grow it past the raw bound.
+const (
+	AppTaskScriptMaxLen = 4 * 1024 // 4 KiB
+)
+
 // Health status action flags
 const (
 	HealthStatusActionActive uint32 = 1 << 1 // health status: active

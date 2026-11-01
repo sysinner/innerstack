@@ -55,6 +55,13 @@ func newAppDeployCommand() *cobra.Command {
 			return fmt.Errorf("--name is required")
 		}
 
+		// Reject unknown actions locally to fail fast with a clear error;
+		// the server-side validation in AppInstanceDeploy is authoritative
+		// and shares the same rule via inapi.DeployActionValid.
+		if err := inapi.DeployActionValid(action); err != nil {
+			return err
+		}
+
 		var spec *inapi.AppSpec
 		if specFile != "" {
 			var s inapi.AppSpec
@@ -83,12 +90,12 @@ func newAppDeployCommand() *cobra.Command {
 				return fmt.Errorf("resources.volume_min (or legacy volume_limit) is required")
 			}
 
-			// Validate task trigger fields uniqueness
+			// Validate tasks (trigger exclusivity, script length bound)
 			for _, task := range s.Tasks {
 				if task == nil {
 					continue
 				}
-				if err := inapi.ValidateTaskTrigger(task); err != nil {
+				if err := inapi.ValidateAppSpecTask(task); err != nil {
 					return fmt.Errorf("task %q: %w", task.Name, err)
 				}
 			}

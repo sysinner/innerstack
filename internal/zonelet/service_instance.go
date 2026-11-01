@@ -50,9 +50,24 @@ func (s *zoneServer) AppInstanceDeploy(
 	if req.Name == "" {
 		return nil, errors.New("name is required")
 	}
+
+	// The instance name must be an RFC 1123 DNS label: it is published as a
+	// DNS record by the embedded DNS server, used as a gateway upstream and
+	// validated by the inagent at bootstrap (ENV APP_NAME). Every writer
+	// path enforces the same rule so a stored name is always valid.
 	if err := inapi.DNSLabelValid(req.Name); err != nil {
 		return nil, fmt.Errorf("name: %w", err)
 	}
+
+	// Validate the deploy action up front, before any spec or instance is
+	// persisted: an invalid action must fail the request atomically instead
+	// of consuming an AppSpec version bump (see refreshAppSpec below).
+	// Normalize restart to start here so the paths below only ever see a
+	// workflow-registered action (start, stop, destroy).
+	if err := inapi.DeployActionValid(req.Deploy.GetAction()); err != nil {
+		return nil, err
+	}
+	action := inapi.DeployActionNormalize(req.Deploy.GetAction())
 
 	// Determine whether this is a create or update by looking up the instance
 	// by name (the logical key).
@@ -146,12 +161,12 @@ func (s *zoneServer) AppInstanceDeploy(
 			return nil, err
 		}
 
-		// Validate task trigger fields uniqueness (mutually exclusive)
+		// Validate tasks (trigger exclusivity, script length bound)
 		for _, task := range req.Spec.Tasks {
 			if task == nil {
 				continue
 			}
-			if err := inapi.ValidateTaskTrigger(task); err != nil {
+			if err := inapi.ValidateAppSpecTask(task); err != nil {
 				return nil, fmt.Errorf("task %q: %w", task.Name, err)
 			}
 		}
@@ -316,18 +331,10 @@ func (s *zoneServer) AppInstanceDeploy(
 			instance.Deploy.Configs = req.Deploy.Configs
 		}
 
-		// Update deploy action if provided. restart is a transient signal
-		// rather than a recorded state: the hostlet rebuilds a container
-		// whenever Deploy.Revision changes, and the unconditional revision
-		// bump below therefore performs the stop/start cycle. Normalize
-		// restart to start so the hostlet workflow (which only registers
-		// start/stop/destroy) brings the container back up after recreate.
-		if req.Deploy != nil && req.Deploy.Action != "" {
-			if req.Deploy.Action == inapi.OpActionRestart {
-				instance.Deploy.Action = inapi.OpActionStart
-			} else {
-				instance.Deploy.Action = req.Deploy.Action
-			}
+		// Update deploy action if provided; entry validation and
+		// normalization already resolved it to a recorded action.
+		if action != "" {
+			instance.Deploy.Action = action
 		}
 
 		// Update deploy dependency bindings if provided
@@ -369,6 +376,15 @@ func (s *zoneServer) AppInstanceDeploy(
 		)
 	} else {
 		// Create a new instance
+
+		// stop/destroy address an existing instance; against an unknown
+		// name they are a client error, not a silently-ignored flag (the
+		// create path always starts; restart normalized to start above).
+		if action == inapi.OpActionStop || action == inapi.OpActionDestroy {
+			return nil, fmt.Errorf(
+				"instance %q not found (action %q requires an existing instance)",
+				req.Name, action)
+		}
 
 		// Check name uniqueness within the zone
 		if err := validateInstanceNameUnique(req.Name); err != nil {

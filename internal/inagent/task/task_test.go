@@ -15,6 +15,7 @@
 package task
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/sysinner/innerstack/v2/pkg/inapi"
@@ -100,5 +101,22 @@ func TestOnStartupAggregate(t *testing.T) {
 				t.Fatalf("state=%q want %q", st, c.wantSt)
 			}
 		})
+	}
+}
+
+func TestTaskCmdScriptLenLimit(t *testing.T) {
+	resetExecStatuses()
+
+	// An oversized rendered script must be rejected before any process is
+	// spawned, so the engine records a failure instead of stalling on a
+	// stdin write that can never complete.
+	es := &executorStatus{ExecWindow: 1000}
+	err := taskCmd(&inapi.AppSpecTask{Name: "boot1"}, es,
+		strings.Repeat("a", inapi.AppTaskScriptMaxLen+1))
+	if err == nil {
+		t.Fatal("taskCmd oversized script: want error, got nil")
+	}
+	if es.activeCmd() != nil {
+		t.Error("taskCmd oversized script: no process should be published")
 	}
 }

@@ -17,6 +17,7 @@ package task
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -39,7 +40,8 @@ var (
 
 func dependAllow(task *inapi.AppSpecTask) bool {
 	for _, name := range task.DependsOn {
-		if es, ok := execStatuses[name]; !ok || (es.DoneUpdated < es.ExecWindow) {
+		es, ok := execStatuses[name]
+		if !ok || es.shared().DoneUpdated < es.ExecWindow {
 			return false
 		}
 	}
@@ -56,15 +58,7 @@ func Kill() error {
 	for _, task := range appReplicaInstance.App.Spec.Tasks {
 
 		if es, ok := execStatuses[task.Name]; ok {
-			if es.Cmd != nil && es.Cmd.Process != nil {
-				es.Cmd.Process.Kill()
-				// Wait for the goroutine in taskCmd to finish Wait() and reap the child
-				slog.Info(fmt.Sprintf("task [%s] kill", task.Name))
-				deadline := time.Now().Add(3 * time.Second)
-				for es.Cmd != nil && time.Now().Before(deadline) {
-					time.Sleep(10e6)
-				}
-			}
+			killAndWaitReap(es, task.Name)
 		}
 	}
 
@@ -92,8 +86,6 @@ func Run(app *inapi.AppReplicaInstance) error {
 
 	appReplicaInstance = app
 
-	appReplicaInstance = app
-
 	var (
 		params map[string]string
 
@@ -118,24 +110,28 @@ func Run(app *inapi.AppReplicaInstance) error {
 			execStatuses[task.Name] = es
 		}
 
+		// Snapshot of the Wait-goroutine-shared fields (see types.go);
+		// ExecWindow is engine-only and read live.
+		st := es.shared()
+
 		switch {
 		case task.GetOnStartup():
 
 			if es.ExecWindow > 0 &&
-				es.DoneUpdated == 0 &&
-				es.FailUpdated >= es.ExecWindow {
+				st.DoneUpdated == 0 &&
+				st.FailUpdated >= es.ExecWindow {
 				// fail and retry
 				es.ExecWindow = max(es.ExecWindow+minRetryIntervalSeconds, tn)
 			}
 
 		case task.GetIntervalSeconds() > 0:
-			lastUpdated := max(es.DoneUpdated, es.FailUpdated)
+			lastUpdated := max(st.DoneUpdated, st.FailUpdated)
 			if lastUpdated+task.GetIntervalSeconds() <= tn {
 				es.ExecWindow = max(es.ExecWindow+minRetryIntervalSeconds, tn)
 			}
 
 		case task.Cron != "":
-			lastUpdated := max(es.DoneUpdated, es.FailUpdated)
+			lastUpdated := max(st.DoneUpdated, st.FailUpdated)
 			if es.ExecWindow == 0 || es.ExecWindow <= lastUpdated {
 				if sched, err := CronParse(task.Cron); err == nil {
 					t := sched.Next(time.Now())
@@ -153,7 +149,7 @@ func Run(app *inapi.AppReplicaInstance) error {
 			continue
 		}
 
-		if es.DoneUpdated >= es.ExecWindow {
+		if st.DoneUpdated >= es.ExecWindow {
 			continue
 		}
 
@@ -165,9 +161,11 @@ func Run(app *inapi.AppReplicaInstance) error {
 			params = inconf.VarParams(app)
 		}
 
-		if err := taskAsyncAction(task, es, params); err != nil {
+		if err := taskAsyncAction(task, es, st, params); err != nil {
+			cmdMu.Lock()
 			es.DoneUpdated = 0
 			es.FailUpdated = max(time.Now().Unix(), es.ExecWindow)
+			cmdMu.Unlock()
 			slog.Info(fmt.Sprintf("task [%s] stats, msg %s", task.Name, err.Error()))
 		}
 
@@ -200,15 +198,16 @@ func OnStartupAggregate(app *inapi.AppReplicaInstance) (string, string) {
 			pending++
 			continue
 		}
+		st := es.shared()
 		switch {
-		case es.FailUpdated > 0 && es.DoneUpdated < es.FailUpdated:
+		case st.FailUpdated > 0 && st.DoneUpdated < st.FailUpdated:
 			failed++
 			if failedName == "" {
 				failedName = t.Name
 			}
-		case es.DoneUpdated > 0:
+		case st.DoneUpdated > 0:
 			// succeeded
-		case es.State == execRunning:
+		case st.State == execRunning:
 			running++
 		default:
 			pending++
@@ -245,85 +244,49 @@ func taskSyncAction(
 	//
 	script = inconf.RenderWithExpand(script, dms)
 
-	cmd := exec.Command("sh")
-
-	in, err := cmd.StdinPipe()
-	if err != nil {
+	// The rendered script can grow past the spec bound via template
+	// expansion; reject it instead of running the oversized payload.
+	if err := inapi.ValidateTaskScript(script); err != nil {
 		return err
 	}
 
 	// setup stdout/stderr capture using outputBuf
 	outputBuf := make([]byte, 0, 4096)
-	outputWriter := &outputBuffer{buf: &outputBuf}
-	cmd.Stdout = outputWriter
-	cmd.Stderr = outputWriter
 
-	// Set working directory, default to HomeDir(/home/action)
-	if task.WorkingDir == "" {
-		task.WorkingDir = hostapi.HomeDir
-	}
-	cmd.Dir = task.WorkingDir
-
-	// Set user credentials: only support "root" and "action" (default)
-	// - root: uid=0, gid=0
-	// - action (default): uid=2048, gid=2048 (/home/action)
-	uid := config.DefaultUserID
-	gid := config.DefaultGroupID
-	if task.RunUser == "root" {
-		uid = 0
-		gid = 0
-	} else if task.RunUser != "" && task.RunUser != "action" {
-		slog.Warn(fmt.Sprintf("task user invalid (%s), using default 'action'", task.RunUser))
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Credential: &syscall.Credential{
-			Uid: uint32(uid),
-			Gid: uint32(gid),
-		},
-	}
-
-	in.Write([]byte("set -e\n" + script + "\nexit\n"))
-	in.Close()
+	cmd := newTaskShellCmd(task, "set -e\n"+script+"\nexit\n", &outputBuf)
 
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 
-	// Channel signals when the Wait goroutine has finished reaping
-	waitDone := make(chan struct{}, 1)
+	// waitDone carries the final ProcessState from the Wait goroutine, so
+	// the select below never reads cmd.ProcessState while Wait writes it.
+	waitDone := make(chan *os.ProcessState, 1)
 	go func() {
 		cmd.Wait()
-		waitDone <- struct{}{}
+		waitDone <- cmd.ProcessState
 	}()
 
-	ttl := time.Now().UnixMilli() + 5000
-
-	for {
-		time.Sleep(10e6)
-
-		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
-
-			if cmd.ProcessState.Success() {
-				slog.Info(fmt.Sprintf("task [%s] success", task.Name))
-			} else {
-				slog.Error(fmt.Sprintf("task [%s] failed, err %s", task.Name, string(outputBuf)))
-			}
-
-			break
-		}
-
-		if time.Now().UnixMilli() > ttl {
-			slog.Warn(fmt.Sprintf("task [%s] ttl", task.Name))
-			cmd.Process.Kill()
-			break
-		}
-	}
-
-	// Ensure the child is reaped by waiting for the Wait goroutine
 	select {
-	case <-waitDone:
-	case <-time.After(3 * time.Second):
-		slog.Warn(fmt.Sprintf("task [%s] wait timeout", task.Name))
+	case ps := <-waitDone:
+		// Do not gate on ps.Exited(): signal death is a final status too
+		// (see the Wait goroutine in taskCmd).
+		if ps != nil && ps.Success() {
+			slog.Info(fmt.Sprintf("task [%s] success", task.Name))
+		} else {
+			slog.Error(fmt.Sprintf("task [%s] failed, err %s", task.Name, string(outputBuf)))
+		}
+
+	case <-time.After(5 * time.Second):
+		slog.Warn(fmt.Sprintf("task [%s] ttl", task.Name))
+		cmd.Process.Kill()
+
+		// Ensure the child is reaped by waiting for the Wait goroutine
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+			slog.Warn(fmt.Sprintf("task [%s] wait timeout", task.Name))
+		}
 	}
 
 	return nil
@@ -332,22 +295,21 @@ func taskSyncAction(
 func taskAsyncAction(
 	task *inapi.AppSpecTask,
 	es *executorStatus,
+	st sharedStatus,
 	dms map[string]string,
 ) error {
-
-	if es.DoneUpdated >= es.ExecWindow {
-		return nil
-	}
 
 	tn := time.Now().Unix()
 
 	//
-	if es.Cmd != nil {
+	if st.Busy {
 
-		if es.Updated+60 < tn {
+		if st.Updated+60 < tn {
 			duration := time.Duration(tn-es.ExecWindow) * time.Second
 			slog.Info(fmt.Sprintf("task [%s] running, duration %s", task.Name, duration))
+			cmdMu.Lock()
 			es.Updated = tn
+			cmdMu.Unlock()
 		}
 
 		return nil
@@ -366,8 +328,10 @@ func taskAsyncAction(
 	}
 
 	//
+	cmdMu.Lock()
 	es.State = execRunning
 	es.Updated = tn
+	cmdMu.Unlock()
 
 	//
 	script = inconf.RenderWithExpand(script, dms)
@@ -386,36 +350,25 @@ func taskAsyncAction(
 	return nil
 }
 
-func taskCmd(task *inapi.AppSpecTask, es *executorStatus, script string) error {
+// newTaskShellCmd assembles the `sh` child for a task: script on stdin (as
+// a reader, so exec itself owns the pipe and its copy goroutine -- the
+// engine can never block on a full pipe), joined stdout/stderr capture into
+// out, working-directory default and run-user credentials. It does not
+// start the process.
+func newTaskShellCmd(task *inapi.AppSpecTask, stdin string, out *[]byte) *exec.Cmd {
+	cmd := exec.Command("sh")
+	cmd.Stdin = strings.NewReader(stdin)
 
-	if es.Cmd != nil && es.Cmd.Process != nil {
-		es.Cmd.Process.Kill()
-		// Wait for the existing Wait() goroutine to reap the child
-		deadline := time.Now().Add(3 * time.Second)
-		for es.Cmd != nil && time.Now().Before(deadline) {
-			time.Sleep(10e6)
-		}
-	}
-
-	es.Cmd = exec.Command("sh")
-
-	in, err := es.Cmd.StdinPipe()
-	if err != nil {
-		es.Cmd = nil
-		return err
-	}
-
-	// setup stdout/stderr capture using OutputBuf
-	es.OutputBuf = make([]byte, 0, 4096)
-	outputWriter := &outputBuffer{buf: &es.OutputBuf}
-	es.Cmd.Stdout = outputWriter
-	es.Cmd.Stderr = outputWriter
+	// setup stdout/stderr capture
+	outputWriter := &outputBuffer{buf: out}
+	cmd.Stdout = outputWriter
+	cmd.Stderr = outputWriter
 
 	// Set working directory, default to HomeDir(/home/action)
 	if task.WorkingDir == "" {
 		task.WorkingDir = hostapi.HomeDir
 	}
-	es.Cmd.Dir = task.WorkingDir
+	cmd.Dir = task.WorkingDir
 
 	// Set user credentials: only support "root" and "action" (default)
 	// - root: uid=0, gid=0
@@ -434,76 +387,150 @@ func taskCmd(task *inapi.AppSpecTask, es *executorStatus, script string) error {
 			),
 		)
 	}
-	es.Cmd.SysProcAttr = &syscall.SysProcAttr{
+	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{
 			Uid: uint32(uid),
 			Gid: uint32(gid),
 		},
 	}
 
-	in.Write([]byte("set -e\nset -o pipefail\n" + script + "\nexit\n"))
-	in.Close()
+	return cmd
+}
+
+// killAndWaitReap kills the executor's live process and waits for its Wait
+// goroutine to reap the child and clear the handle, bounded at 3 seconds.
+func killAndWaitReap(es *executorStatus, taskName string) {
+	// The handle is stable once read under cmdMu; act on it outside the
+	// lock so the Wait goroutine is never blocked.
+	cmd := es.activeCmd()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	cmd.Process.Kill()
+	slog.Info(fmt.Sprintf("task [%s] kill", taskName))
+	deadline := time.Now().Add(3 * time.Second)
+	for es.activeCmd() != nil && time.Now().Before(deadline) {
+		time.Sleep(10e6)
+	}
+}
+
+func taskCmd(task *inapi.AppSpecTask, es *executorStatus, script string) error {
+
+	// Re-check the rendered script against the global bound: template
+	// expansion can grow a spec-valid script past the limit.
+	if err := inapi.ValidateTaskScript(script); err != nil {
+		return err
+	}
+
+	// A live previous process is killed and reaped before relaunching.
+	killAndWaitReap(es, task.Name)
+
+	// setup stdout/stderr capture using OutputBuf
+	es.OutputBuf = make([]byte, 0, 4096)
+
+	cmd := newTaskShellCmd(task,
+		"set -e\nset -o pipefail\n"+script+"\nexit\n", &es.OutputBuf)
 
 	execStarted := time.Now()
 
-	if err := es.Cmd.Start(); err != nil {
-		es.Cmd = nil
+	if err := cmd.Start(); err != nil {
 		return err
 	}
+
+	// Publish the handle only after a successful Start: a failed setup
+	// leaves the executor without a live process, nothing to clear.
+	cmdMu.Lock()
+	es.Cmd = cmd
+	cmdMu.Unlock()
+
+	// Capture the launch window here: reading es.ExecWindow from the Wait
+	// goroutine below would race with the engine loop bumping it.
+	execWindow := es.ExecWindow
 
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error(fmt.Sprintf("task [%s] wait goroutine panic: %v", task.Name, r))
 				cmdMu.Lock()
-				es.Cmd = nil
+				if es.Cmd == cmd {
+					es.Cmd = nil
+				}
 				cmdMu.Unlock()
 			}
 		}()
 
-		es.Cmd.Wait()
+		cmd.Wait()
+
+		// Mutate the shared fields under cmdMu; format and log outside the
+		// lock so a chatty task cannot hold up the engine tick.
+		var (
+			recorded bool
+			success  bool
+			output   string
+			failMsg  string
+		)
 
 		cmdMu.Lock()
-		defer cmdMu.Unlock()
 
-		if es.Cmd == nil {
+		if es.Cmd != cmd {
+			cmdMu.Unlock()
 			return
 		}
 
-		if es.Cmd.ProcessState != nil && es.Cmd.ProcessState.Exited() {
+		// ProcessState is complete once Wait returns. It must be inspected
+		// without an Exited() guard: a process killed by a signal (OOM,
+		// SIGKILL) does not count as "exited", and skipping this block would
+		// leave the task in execRunning forever -- no failure recorded, no
+		// retry scheduled, dependents blocked.
+		if cmd.ProcessState != nil {
+
+			success = cmd.ProcessState.Success()
+			output = strings.TrimSpace(string(es.OutputBuf))
 
 			es.State = execExited
-
-			if es.Cmd.ProcessState.Success() {
-				es.DoneUpdated = max(time.Now().Unix(), es.ExecWindow)
+			if success {
+				es.DoneUpdated = max(time.Now().Unix(), execWindow)
 				es.FailUpdated = 0
-				slog.Info(fmt.Sprintf("task [%s] success, duration %v",
-					task.Name, time.Since(execStarted)))
 			} else {
-				es.Output = strings.TrimSpace(string(es.OutputBuf))
-				if es.Output != "" {
-					es.FailMessage = fmt.Sprintf("process error %s, output: %s",
-						es.Cmd.ProcessState.String(), es.Output)
+				if output != "" {
+					failMsg = fmt.Sprintf("process error %s, output: %s",
+						cmd.ProcessState.String(), output)
 				} else {
-					es.FailMessage = "process error " + es.Cmd.ProcessState.String()
+					failMsg = "process error " + cmd.ProcessState.String()
 				}
+				es.Output = output
+				es.FailMessage = failMsg
 				es.DoneUpdated = 0
-				es.FailUpdated = max(time.Now().Unix(), es.ExecWindow)
-				slog.Error(
-					fmt.Sprintf("task [%s] failed, duration %v, err %s, output %s, script %s",
-						task.Name, time.Since(execStarted), es.FailMessage, es.Output, script),
-				)
+				es.FailUpdated = max(time.Now().Unix(), execWindow)
 			}
-
 			es.Cmd = nil
 			es.Updated = time.Now().Unix()
+			recorded = true
+		}
+
+		cmdMu.Unlock()
+
+		if !recorded {
+			return
+		}
+
+		if success {
+			slog.Info(fmt.Sprintf("task [%s] success, duration %v",
+				task.Name, time.Since(execStarted)))
+		} else {
+			slog.Error(
+				fmt.Sprintf("task [%s] failed, duration %v, err %s, output %s, script %s",
+					task.Name, time.Since(execStarted), failMsg, output, script),
+			)
 		}
 	}()
 
 	return nil
 }
 
-// outputBuffer is a thread-safe writer that appends to a byte slice
+// outputBuffer appends to a byte slice. It is driven only by the exec
+// copy goroutines of a single command, which cmd.Wait drains before the
+// captured output is read.
 type outputBuffer struct {
 	buf *[]byte
 }

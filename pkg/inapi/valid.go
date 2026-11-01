@@ -74,6 +74,51 @@ func init() {
 	Ip4AddrValid = newValidator("required,tcp4_addr")
 }
 
+// DeployActionValid checks that action is an accepted AppDeploy.Action value.
+// The empty string means "no action requested" and is always valid. It is
+// the single source shared by the CLI and the zonelet so both gates stay in
+// sync.
+func DeployActionValid(action string) error {
+	switch action {
+	case "", OpActionStart, OpActionStop, OpActionDestroy, OpActionRestart:
+		return nil
+	default:
+		return fmt.Errorf(
+			"invalid deploy action %q (expect start, stop, destroy or restart)", action)
+	}
+}
+
+// DeployActionNormalize maps a validated deploy action to its recorded
+// form: restart is a transient signal, not a recorded state -- the zonelet
+// bumps Deploy.Revision and the hostlet rebuilds the container on revision
+// change, which performs the stop/start cycle, so restart normalizes to
+// start. Call DeployActionValid first; every other action passes through.
+func DeployActionNormalize(action string) string {
+	if action == OpActionRestart {
+		return OpActionStart
+	}
+	return action
+}
+
+// ValidateAppSpecTask runs the per-task spec validations: trigger-field
+// exclusivity and the global script length bound.
+func ValidateAppSpecTask(task *AppSpecTask) error {
+	if err := ValidateTaskTrigger(task); err != nil {
+		return err
+	}
+	return ValidateTaskScript(task.Script)
+}
+
+// ValidateTaskScript enforces the global script length bound
+// (AppTaskScriptMaxLen) on an AppSpecTask script.
+func ValidateTaskScript(script string) error {
+	if len(script) > AppTaskScriptMaxLen {
+		return fmt.Errorf("script length %d exceeds the max %d",
+			len(script), AppTaskScriptMaxLen)
+	}
+	return nil
+}
+
 func newValidator(rule string) Validator {
 	return func(str string) error {
 		if err := validate.Var(str, rule); err != nil {
