@@ -23,6 +23,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/hooto/htoml4g/htoml"
 	kvclient "github.com/lynkdb/kvgo/v2/pkg/client"
@@ -401,17 +402,52 @@ func Setup(version string) error {
 	return Config.Flush()
 }
 
+var flushMu sync.Mutex
+
 func Flush() error {
 	return Config.Flush()
 }
 
 func (cfg *ConfigCommon) Flush() error {
-	if cfg.filepath != "" {
-		err := htoml.EncodeToFile(Config, cfg.filepath, nil)
-		if err != nil {
-			return err
-		}
-		os.Chmod(cfg.filepath, 0600)
+	if cfg.filepath == "" {
+		return nil
+	}
+	flushMu.Lock()
+	defer flushMu.Unlock()
+
+	data, err := htoml.Encode(Config, nil)
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(cfg.filepath)
+	tmp, err := os.CreateTemp(dir, ".innerstack.toml.tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, cfg.filepath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	return nil
 }

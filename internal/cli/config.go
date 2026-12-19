@@ -47,10 +47,10 @@ const configFileName = "innerstack_config.toml"
 // Config is the loaded configuration
 var Config ConfigCommon
 
-// configPaths are the paths to search for config files (in order)
-var configPaths = []string{
-	configFileName,
-}
+// configPaths are the paths to search for config files (in order).
+// Never implicitly prefer CWD over home dir so untrusted directories cannot
+// hijack endpoints or capture operator access keys on login.
+var configPaths []string
 
 var defaultConfigPath = configFileName
 
@@ -67,7 +67,9 @@ func (c *ConfigZone) AccessKey() (*inauth.AccessKey, error) {
 func init() {
 	if homeDir, err := os.UserHomeDir(); err == nil {
 		defaultConfigPath = filepath.Join(homeDir, "."+configFileName)
-		configPaths = append(configPaths, defaultConfigPath)
+		configPaths = []string{defaultConfigPath}
+	} else {
+		configPaths = []string{configFileName}
 	}
 }
 
@@ -118,13 +120,43 @@ func (it *ConfigCommon) Zone(name string) (*ConfigZone, error) {
 	return nil, fmt.Errorf("zone (%s) not found in %s", name, loadedConfigPath)
 }
 
-// Flush writes the current configuration back to the config file. The file is
-// recreated with 0600 permissions since it holds access keys.
+// Flush writes the current configuration atomically with 0600 permissions
+// since it holds plaintext access keys.
 func Flush() error {
-	if err := htoml.EncodeToFile(Config, loadedConfigPath); err != nil {
+	data, err := htoml.Encode(Config, nil)
+	if err != nil {
 		return err
 	}
-	return os.Chmod(loadedConfigPath, 0600)
+	dir := filepath.Dir(loadedConfigPath)
+	tmp, err := os.CreateTemp(dir, ".innerstack_config.tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, loadedConfigPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // zoneClient resolves the current zone config and returns a connected
