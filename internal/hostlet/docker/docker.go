@@ -127,9 +127,29 @@ func (it *dockerDriver) init() error {
 
 const vpcNetworkName = "invpc2_docker"
 
+func (it *dockerDriver) getClient() (*drvClient.Client, error) {
+	it.mu.RLock()
+	cli := it.client
+	it.mu.RUnlock()
+	if cli != nil {
+		return cli, nil
+	}
+	if err := it.initClientWithRetry(); err != nil {
+		return nil, err
+	}
+	it.mu.RLock()
+	cli = it.client
+	it.mu.RUnlock()
+	if cli == nil {
+		return nil, errors.New("docker: client not initialized")
+	}
+	return cli, nil
+}
+
 // ensureVpcNetwork ensures the VPC Docker network exists with the correct subnet.
 func (it *dockerDriver) ensureVpcNetwork(ctx context.Context, subnet string) error {
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return err
 	}
 
@@ -148,7 +168,7 @@ func (it *dockerDriver) ensureVpcNetwork(ctx context.Context, subnet string) err
 		return nil
 	}
 
-	networks, err := it.client.ListNetworks()
+	networks, err := cli.ListNetworks()
 	if err != nil {
 		return fmt.Errorf("[docker.ensureVpcNetwork] list networks failed: %w", err)
 	}
@@ -161,7 +181,7 @@ func (it *dockerDriver) ensureVpcNetwork(ctx context.Context, subnet string) err
 				return nil
 			}
 			// Network exists with wrong subnet, remove it
-			if err := it.client.RemoveNetwork(net.ID); err != nil {
+			if err := cli.RemoveNetwork(net.ID); err != nil {
 				return fmt.Errorf("[docker.ensureVpcNetwork] remove old network failed: %w", err)
 			}
 			break
@@ -180,7 +200,7 @@ func (it *dockerDriver) ensureVpcNetwork(ctx context.Context, subnet string) err
 		Context: ctx,
 	}
 
-	netInfo, err := it.client.CreateNetwork(netOpts)
+	netInfo, err := cli.CreateNetwork(netOpts)
 	if err != nil {
 		return fmt.Errorf("[docker.ensureVpcNetwork] create network failed: %w", err)
 	}
@@ -190,16 +210,17 @@ func (it *dockerDriver) ensureVpcNetwork(ctx context.Context, subnet string) err
 	return nil
 }
 
-func (it *dockerDriver) Info(ctx context.Context) (*hostapi.DriverInfo, error) {
-	defer recoverPanic()
+func (it *dockerDriver) Info(ctx context.Context) (_ *hostapi.DriverInfo, retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return nil, err
 	}
 
 	info := &hostapi.DriverInfo{Name: it.Name()}
 
-	if version, err := it.client.Version(); err == nil {
+	if version, err := cli.Version(); err == nil {
 		info.Version = version.Get("Version")
 		info.APIVersion = version.Get("ApiVersion")
 		info.OS = version.Get("Os")
@@ -207,7 +228,7 @@ func (it *dockerDriver) Info(ctx context.Context) (*hostapi.DriverInfo, error) {
 		info.Kernel = version.Get("KernelVersion")
 	}
 
-	if env, err := it.client.Info(); err != nil {
+	if env, err := cli.Info(); err != nil {
 		// Connection lost, reset client for next retry cycle
 		slog.Warn("docker Info failed, resetting client", "error", err)
 		it.resetClient()
@@ -220,13 +241,14 @@ func (it *dockerDriver) Info(ctx context.Context) (*hostapi.DriverInfo, error) {
 	return info, nil
 }
 
-func (it *dockerDriver) Ping(ctx context.Context) error {
-	defer recoverPanic()
+func (it *dockerDriver) Ping(ctx context.Context) (retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return err
 	}
-	if err := it.client.Ping(); err != nil {
+	if err := cli.Ping(); err != nil {
 		// Connection lost, reset client for next retry cycle
 		it.resetClient()
 		return err
@@ -234,14 +256,15 @@ func (it *dockerDriver) Ping(ctx context.Context) error {
 	return nil
 }
 
-func (it *dockerDriver) ImageList(ctx context.Context) ([]*hostapi.ImageInfo, error) {
-	defer recoverPanic()
+func (it *dockerDriver) ImageList(ctx context.Context) (_ []*hostapi.ImageInfo, retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return nil, err
 	}
 
-	images, err := it.client.ListImages(drvClient.ListImagesOptions{
+	images, err := cli.ListImages(drvClient.ListImagesOptions{
 		All:     false,
 		Context: ctx,
 	})
@@ -269,14 +292,15 @@ func (it *dockerDriver) ImageList(ctx context.Context) ([]*hostapi.ImageInfo, er
 	return result, nil
 }
 
-func (it *dockerDriver) ContainerList(ctx context.Context) ([]*hostapi.ContainerInfo, error) {
-	defer recoverPanic()
+func (it *dockerDriver) ContainerList(ctx context.Context) (_ []*hostapi.ContainerInfo, retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return nil, err
 	}
 
-	containers, err := it.client.ListContainers(drvClient.ListContainersOptions{
+	containers, err := cli.ListContainers(drvClient.ListContainersOptions{
 		All:     true,
 		Context: ctx,
 	})
@@ -342,14 +366,15 @@ func (it *dockerDriver) ContainerList(ctx context.Context) ([]*hostapi.Container
 // ContainerInspect returns detailed container info including resource limits.
 func (it *dockerDriver) ContainerInspect(
 	ctx context.Context, nameOrId string,
-) (*hostapi.ContainerInfo, error) {
-	defer recoverPanic()
+) (_ *hostapi.ContainerInfo, retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return nil, err
 	}
 
-	container, err := it.client.InspectContainerWithOptions(drvClient.InspectContainerOptions{
+	container, err := cli.InspectContainerWithOptions(drvClient.InspectContainerOptions{
 		ID:      nameOrId,
 		Context: ctx,
 	})
@@ -464,10 +489,11 @@ func isDockerError(err error, substrings ...string) bool {
 
 func (it *dockerDriver) ContainerCreate(
 	ctx context.Context, opts *hostapi.ContainerCreateOptions,
-) (*hostapi.ContainerInfo, error) {
-	defer recoverPanic()
+) (_ *hostapi.ContainerInfo, retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return nil, err
 	}
 
@@ -593,7 +619,7 @@ func (it *dockerDriver) ContainerCreate(
 		config.User = "root"
 	}
 
-	container, err := it.client.CreateContainer(drvClient.CreateContainerOptions{
+	container, err := cli.CreateContainer(drvClient.CreateContainerOptions{
 		Name:             opts.Name,
 		Config:           config,
 		HostConfig:       hostConfig,
@@ -605,7 +631,7 @@ func (it *dockerDriver) ContainerCreate(
 		if isDockerError(err, "container already exists") {
 			slog.Warn("container already exists, fetching existing",
 				"container", opts.Name)
-			if existing, inspectErr := it.client.InspectContainerWithOptions(
+			if existing, inspectErr := cli.InspectContainerWithOptions(
 				drvClient.InspectContainerOptions{ID: opts.Name}); inspectErr == nil {
 				return &hostapi.ContainerInfo{
 					ID:      existing.ID,
@@ -642,14 +668,15 @@ func (it *dockerDriver) ContainerCreate(
 	}, nil
 }
 
-func (it *dockerDriver) ContainerStart(ctx context.Context, nameOrId string) error {
-	defer recoverPanic()
+func (it *dockerDriver) ContainerStart(ctx context.Context, nameOrId string) (retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return err
 	}
 
-	err := it.client.StartContainerWithContext(nameOrId, nil, ctx)
+	err = cli.StartContainerWithContext(nameOrId, nil, ctx)
 	if err != nil {
 		// OCI runtime failures often indicate a corrupted container config.
 		// Remove the container so the next refresh cycle recreates it.
@@ -659,7 +686,7 @@ func (it *dockerDriver) ContainerStart(ctx context.Context, nameOrId string) err
 		) {
 			slog.Warn("container start OCI/storage error, removing for re-creation",
 				"container", nameOrId, "error", err)
-			if rmErr := it.client.RemoveContainer(drvClient.RemoveContainerOptions{
+			if rmErr := cli.RemoveContainer(drvClient.RemoveContainerOptions{
 				ID: nameOrId, Force: true, Context: ctx,
 			}); rmErr != nil {
 				slog.Warn("container remove after start failure also failed",
@@ -683,14 +710,15 @@ func (it *dockerDriver) ContainerStart(ctx context.Context, nameOrId string) err
 	return nil
 }
 
-func (it *dockerDriver) ContainerStop(ctx context.Context, nameOrId string) error {
-	defer recoverPanic()
+func (it *dockerDriver) ContainerStop(ctx context.Context, nameOrId string) (retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return err
 	}
 
-	err := it.client.StopContainerWithContext(nameOrId, 10, ctx)
+	err = cli.StopContainerWithContext(nameOrId, 10, ctx)
 	if err != nil {
 		// Graceful handling: container already gone or not running
 		if isDockerError(err,
@@ -707,14 +735,15 @@ func (it *dockerDriver) ContainerStop(ctx context.Context, nameOrId string) erro
 	return nil
 }
 
-func (it *dockerDriver) ContainerRemove(ctx context.Context, nameOrId string) error {
-	defer recoverPanic()
+func (it *dockerDriver) ContainerRemove(ctx context.Context, nameOrId string) (retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return err
 	}
 
-	err := it.client.RemoveContainer(drvClient.RemoveContainerOptions{
+	err = cli.RemoveContainer(drvClient.RemoveContainerOptions{
 		ID:      nameOrId,
 		Force:   true,
 		Context: ctx,
@@ -740,14 +769,15 @@ func (it *dockerDriver) ContainerRemove(ctx context.Context, nameOrId string) er
 func (it *dockerDriver) ContainerUpdateRestartPolicy(
 	ctx context.Context,
 	nameOrId, policy string,
-) error {
-	defer recoverPanic()
+) (retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return err
 	}
 
-	err := it.client.UpdateContainer(nameOrId, drvClient.UpdateContainerOptions{
+	err = cli.UpdateContainer(nameOrId, drvClient.UpdateContainerOptions{
 		RestartPolicy: drvClient.RestartPolicy{Name: policy},
 		Context:       ctx,
 	})
@@ -767,13 +797,14 @@ func (it *dockerDriver) ContainerUpdateRestartPolicy(
 	return nil
 }
 
-func (it *dockerDriver) ImagePull(ctx context.Context, image string) error {
-	defer recoverPanic()
+func (it *dockerDriver) ImagePull(ctx context.Context, image string) (retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return err
 	}
-	if err := it.client.PullImage(drvClient.PullImageOptions{
+	if err := cli.PullImage(drvClient.PullImageOptions{
 		Repository: image,
 		Context:    ctx,
 	}, drvClient.AuthConfiguration{}); err != nil {
@@ -788,15 +819,16 @@ func (it *dockerDriver) ImagePull(ctx context.Context, image string) error {
 // error, mirroring the stop/remove idempotency.
 func (it *dockerDriver) ContainerLogs(
 	ctx context.Context, nameOrId string, tail uint32, since int64,
-) ([]string, error) {
-	defer recoverPanic()
+) (_ []string, retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return nil, err
 	}
 
 	var buf bytes.Buffer
-	err := it.client.Logs(drvClient.LogsOptions{
+	err = cli.Logs(drvClient.LogsOptions{
 		Container:    nameOrId,
 		OutputStream: &buf,
 		ErrorStream:  &buf,
@@ -835,17 +867,18 @@ func splitLogLines(b []byte) []string {
 // Returns a snapshot of CPU, memory, network and block I/O metrics.
 func (it *dockerDriver) ContainerStats(
 	ctx context.Context, nameOrId string,
-) (*hostapi.ContainerStats, error) {
-	defer recoverPanic()
+) (_ *hostapi.ContainerStats, retErr error) {
+	defer recoverPanic(&retErr)
 
-	if err := it.init(); err != nil {
+	cli, err := it.getClient()
+	if err != nil {
 		return nil, err
 	}
 
 	statsTimeout := 3 * time.Second
 	statsBuf := make(chan *drvClient.Stats, 2)
 
-	if err := it.client.Stats(drvClient.StatsOptions{
+	if err := cli.Stats(drvClient.StatsOptions{
 		ID:                nameOrId,
 		Stats:             statsBuf,
 		Stream:            false,
@@ -904,11 +937,15 @@ func (it *dockerDriver) ContainerStats(
 }
 
 // recoverPanic is a defensive measure against unexpected panics in the Docker
-// client library. It logs the panic and prevents the hostlet from crashing.
-func recoverPanic() {
+// client library. It logs the panic and converts it to a non-nil error so
+// callers never treat a recovered panic as a nil-error success.
+func recoverPanic(errp *error) {
 	if r := recover(); r != nil {
 		slog.Error("docker driver panic recovered",
 			"error", r, "stack", string(debugStack()))
+		if errp != nil && *errp == nil {
+			*errp = fmt.Errorf("docker driver panic: %v", r)
+		}
 	}
 }
 

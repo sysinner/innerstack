@@ -16,6 +16,7 @@ package zonelet
 
 import (
 	"log/slog"
+	"slices"
 	"sync"
 
 	"github.com/lynkdb/kvgo/v2/pkg/kvapi"
@@ -32,7 +33,7 @@ type appInstanceEntry struct {
 
 type appInstanceSet struct {
 	mu      sync.RWMutex
-	idx     map[string]*appInstanceEntry
+	idx     map[string]int
 	arr     []*appInstanceEntry
 	version uint64
 	ready   bool
@@ -50,8 +51,9 @@ func (it *appInstanceSet) Flush(app *appInstanceEntry) error {
 			"err", rs.ErrorMessage())
 		return rs.Error()
 	} else {
-		app.Meta = rs.Item().Meta
-		it.store(app.Value, nil)
+		newMeta := rs.Item().Meta
+		it.store(app.Value, newMeta)
+		app.Meta = newMeta
 	}
 	return nil
 }
@@ -99,22 +101,25 @@ func (it *appInstanceSet) Store(app *inapi.AppInstance, meta *kvapi.Meta) {
 func (it *appInstanceSet) store(app *inapi.AppInstance, meta *kvapi.Meta) {
 
 	if it.idx == nil {
-		it.idx = map[string]*appInstanceEntry{}
+		it.idx = map[string]int{}
 	}
 
 	if app != nil && meta != nil {
-		entry, ok := it.idx[app.InstanceName()]
-		if ok && meta.Version <= entry.Meta.Version {
-			return
-		} else if ok {
-			entry.Meta = meta
-			entry.Value = app
-		} else {
-			entry = &appInstanceEntry{
+		name := app.InstanceName()
+		if pos, ok := it.idx[name]; ok {
+			if meta.Version <= it.arr[pos].Meta.Version {
+				return
+			}
+			it.arr[pos] = &appInstanceEntry{
 				Meta:  meta,
 				Value: app,
 			}
-			it.idx[app.InstanceName()] = entry
+		} else {
+			entry := &appInstanceEntry{
+				Meta:  meta,
+				Value: app,
+			}
+			it.idx[name] = len(it.arr)
 			it.arr = append(it.arr, entry)
 		}
 		it.version = max(it.version, meta.Version)
@@ -129,15 +134,19 @@ func (it *appInstanceSet) Load(id string) *appInstanceEntry {
 		return nil
 	}
 
-	if entry, ok := it.idx[id]; ok {
-		return entry
+	if pos, ok := it.idx[id]; ok {
+		return it.arr[pos]
 	}
 
 	return nil
 }
 
 func (it *appInstanceSet) Iter(f func(entry *appInstanceEntry) bool) {
-	for _, v := range it.arr {
+	it.mu.RLock()
+	snap := slices.Clone(it.arr)
+	it.mu.RUnlock()
+
+	for _, v := range snap {
 		if !f(v) {
 			break
 		}
@@ -145,10 +154,14 @@ func (it *appInstanceSet) Iter(f func(entry *appInstanceEntry) bool) {
 }
 
 func (it *appInstanceSet) Len() int {
+	it.mu.RLock()
+	defer it.mu.RUnlock()
 	return len(it.arr)
 }
 
 func (it *appInstanceSet) IsReady() bool {
+	it.mu.RLock()
+	defer it.mu.RUnlock()
 	return it.ready
 }
 
@@ -156,7 +169,7 @@ func (it *appInstanceSet) Clear() {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 
-	it.idx = map[string]*appInstanceEntry{}
+	it.idx = map[string]int{}
 	it.arr = []*appInstanceEntry{}
 	it.version = 0
 	it.ready = false

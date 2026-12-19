@@ -1,6 +1,7 @@
 package inapi
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/lynkdb/kvgo/v2/pkg/kvapi"
@@ -13,15 +14,19 @@ type KvEntry struct {
 
 type KvSet struct {
 	mu      sync.RWMutex
-	idx     map[string]*KvEntry
+	idx     map[string]int
 	arr     []*KvEntry
 	version uint64
 	ready   bool
 }
 
 func (it *KvSet) Fresh(fn func() error) {
-	if err := fn(); err == nil && len(it.arr) > 0 {
-		it.ready = true
+	if err := fn(); err == nil {
+		it.mu.Lock()
+		if len(it.arr) > 0 {
+			it.ready = true
+		}
+		it.mu.Unlock()
 	}
 }
 
@@ -33,18 +38,17 @@ func (it *KvSet) Store(key string, meta *kvapi.Meta, val any) {
 	defer it.mu.Unlock()
 
 	if it.idx == nil {
-		it.idx = map[string]*KvEntry{}
+		it.idx = map[string]int{}
 	}
 
-	if entry, ok := it.idx[key]; ok {
-		entry.Meta = meta
-		entry.Value = val
+	entry := &KvEntry{
+		Meta:  meta,
+		Value: val,
+	}
+	if pos, ok := it.idx[key]; ok {
+		it.arr[pos] = entry
 	} else {
-		entry = &KvEntry{
-			Meta:  meta,
-			Value: val,
-		}
-		it.idx[key] = entry
+		it.idx[key] = len(it.arr)
 		it.arr = append(it.arr, entry)
 	}
 
@@ -61,15 +65,19 @@ func (it *KvSet) Load(key string) *KvEntry {
 		return nil
 	}
 
-	if entry, ok := it.idx[key]; ok {
-		return entry
+	if pos, ok := it.idx[key]; ok {
+		return it.arr[pos]
 	}
 
 	return nil
 }
 
 func (it *KvSet) Iter(f func(entry *KvEntry) bool) {
-	for _, v := range it.arr {
+	it.mu.RLock()
+	snap := slices.Clone(it.arr)
+	it.mu.RUnlock()
+
+	for _, v := range snap {
 		if !f(v) {
 			break
 		}
@@ -77,10 +85,14 @@ func (it *KvSet) Iter(f func(entry *KvEntry) bool) {
 }
 
 func (it *KvSet) Len() int {
+	it.mu.RLock()
+	defer it.mu.RUnlock()
 	return len(it.arr)
 }
 
 func (it *KvSet) IsReady() bool {
+	it.mu.RLock()
+	defer it.mu.RUnlock()
 	return it.ready
 }
 
@@ -88,7 +100,7 @@ func (it *KvSet) Clear() {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 
-	it.idx = map[string]*KvEntry{}
+	it.idx = map[string]int{}
 	it.arr = []*KvEntry{}
 	it.version = 0
 	it.ready = false

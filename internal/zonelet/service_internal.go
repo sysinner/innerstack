@@ -224,7 +224,10 @@ func mergeHostReplicaStages(hostId string, reports []*inapi.HostReplicaStageRepo
 			continue
 		}
 
-		repNode := app.Value.Deploy.StagesRoot().ReplicaStage(rpt.ReplicaId)
+		// Clone before mutating Deploy.Stages so concurrent readers never race
+		// on the shared in-memory AppInstance stored in gAppInstanceSet.
+		cloned := proto.Clone(app.Value).(*inapi.AppInstance)
+		repNode := cloned.Deploy.StagesRoot().ReplicaStage(rpt.ReplicaId)
 
 		before, errBefore := proto.Marshal(repNode)
 
@@ -236,7 +239,7 @@ func mergeHostReplicaStages(hostId string, reports []*inapi.HostReplicaStageRepo
 		// Apply reported relayed (host-side/inagent) stages. Discard stages
 		// based on a stale deploy revision (the meta they were recorded
 		// against has since changed) or non-relayed stage names.
-		curRev := app.Value.Deploy.Revision
+		curRev := cloned.Deploy.Revision
 		for _, s := range rpt.Stages {
 			if s == nil || s.Name == "" {
 				continue
@@ -261,7 +264,11 @@ func mergeHostReplicaStages(hostId string, reports []*inapi.HostReplicaStageRepo
 			continue
 		}
 
-		if err := gAppInstanceSet.Flush(app); err != nil {
+		updated := &appInstanceEntry{
+			Meta:  app.Meta,
+			Value: cloned,
+		}
+		if err := gAppInstanceSet.Flush(updated); err != nil {
 			slog.Warn("merge host replica stages flush failed",
 				"instance_name", rpt.InstanceName,
 				"replica_id", rpt.ReplicaId,

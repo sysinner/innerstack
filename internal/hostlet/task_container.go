@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,10 +66,36 @@ const (
 )
 
 var (
+	ctrDriverMu  sync.RWMutex
 	ctrDriver    hostapi.Driver
 	ctrDrivers   []hostapi.Driver
 	lxcfsEnabled atomic.Bool
 )
+
+func getCtrDriver() hostapi.Driver {
+	ctrDriverMu.RLock()
+	d := ctrDriver
+	ctrDriverMu.RUnlock()
+	return d
+}
+
+func setCtrDriver(d hostapi.Driver) {
+	ctrDriverMu.Lock()
+	ctrDriver = d
+	if d != nil {
+		found := false
+		for _, prev := range ctrDrivers {
+			if prev == d {
+				found = true
+				break
+			}
+		}
+		if !found {
+			ctrDrivers = append(ctrDrivers, d)
+		}
+	}
+	ctrDriverMu.Unlock()
+}
 
 // Workflow State Machine:
 //
@@ -250,15 +277,19 @@ func containerRestartRefresh() {
 		if info.LastRestartCheck+restartCheckInterval > tn {
 			return true
 		}
-		info.LastRestartCheck = tn
+
+		updated := *info
+		updated.LastRestartCheck = tn
 
 		ctrInfo, err := ctrDriver.ContainerInspect(ctx, info.Name)
 		if err != nil {
+			hoststatus.ContainerList.Store(info.Name, &updated)
 			slog.Debug("restart count inspect failed",
 				"container", info.Name, "err", err)
 			return true
 		}
-		info.RestartCount = ctrInfo.RestartCount
+		updated.RestartCount = ctrInfo.RestartCount
+		hoststatus.ContainerList.Store(info.Name, &updated)
 		return true
 	})
 }
@@ -332,14 +363,13 @@ func containerStatusRefresh() error {
 	defer cancel()
 
 	// Initialize driver
-	if ctrDriver == nil {
+	if getCtrDriver() == nil {
 		driver, err := docker.NewDriver()
 		if err != nil {
 			slog.Warn("container driver init failed", "error", err)
 			return err
 		}
-		ctrDriver = driver
-		ctrDrivers = append(ctrDrivers, driver)
+		setCtrDriver(driver)
 	}
 
 	// Check service availability
@@ -383,11 +413,13 @@ func containerStatusRefresh() error {
 		if prev, ok := hoststatus.ContainerList.Load(ctr.Name); !ok {
 			hoststatus.ContainerList.Store(ctr.Name, ctr)
 		} else if pctr, ok := prev.(*hostapi.ContainerInfo); ok {
-			pctr.Started = ctr.Started
-			pctr.Created = ctr.Created
-			pctr.State = ctr.State
-			pctr.Image = ctr.Image
-			pctr.IP = ctr.IP
+			updated := *pctr
+			updated.Started = ctr.Started
+			updated.Created = ctr.Created
+			updated.State = ctr.State
+			updated.Image = ctr.Image
+			updated.IP = ctr.IP
+			hoststatus.ContainerList.Store(ctr.Name, &updated)
 		}
 	}
 	hoststatus.ContainerReady.Store(true)
@@ -449,7 +481,7 @@ func containerControlRefresh() error {
 			// Align with the current deploy revision; a new revision clears
 			// stale stage progress from a prior deploy.
 			re.SyncRevision(app.Deploy.Revision)
-			if re.Stage.Find(inapi.AppDeployStageNameHostRecv) == nil {
+			if !re.HasStage(inapi.AppDeployStageNameHostRecv) {
 				re.SetInstant(inapi.AppDeployStageNameHostRecv, "")
 			}
 
@@ -638,12 +670,15 @@ func containerSpecReset(rep *inapi.AppReplicaInstance) bool {
 	if info.LastInspectTime+1800 < tn {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultContainerTimeout)
 		if ifo, err := ctrDriver.ContainerInspect(ctx, rep.ContainerName()); err == nil {
-			info.CpuLimit = ifo.CpuLimit
-			info.MemoryLimit = ifo.MemoryLimit
-			info.Ports = ifo.Ports
-			info.IP = ifo.IP
-			info.Binds = ifo.Binds
-			info.LastInspectTime = tn
+			updated := *info
+			updated.CpuLimit = ifo.CpuLimit
+			updated.MemoryLimit = ifo.MemoryLimit
+			updated.Ports = ifo.Ports
+			updated.IP = ifo.IP
+			updated.Binds = ifo.Binds
+			updated.LastInspectTime = tn
+			hoststatus.ContainerList.Store(rep.ContainerName(), &updated)
+			info = &updated
 		}
 		cancel()
 	}
@@ -1662,7 +1697,8 @@ func containerCreate(rep *inapi.AppReplicaInstance) error {
 // on a 10-second cadence, independent of the status/container loops.
 func containerStatsRefresh() error {
 
-	if ctrDriver == nil ||
+	drv := getCtrDriver()
+	if drv == nil ||
 		!hoststatus.ContainerReady.Load() {
 		return nil
 	}
@@ -1694,7 +1730,7 @@ func containerStatsRefresh() error {
 
 		live[name] = struct{}{}
 
-		cs, err := ctrDriver.ContainerStats(ctx, name)
+		cs, err := drv.ContainerStats(ctx, name)
 		if err != nil {
 			slog.Debug("container stats refresh failed",
 				"container", name, "err", err)

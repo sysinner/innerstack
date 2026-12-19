@@ -24,20 +24,15 @@ import (
 type appCredential struct {
 	ak *AccessKey
 
-	Header TokenHeader
-	Claims AuthClaims
-
 	jti string
 
 	signer Signer
-
-	signingString string
-	signString    string
 }
 
 func NewAppCredential(ak *AccessKey, args ...any) AppCredential {
 	ac := &appCredential{
-		ak: ak,
+		ak:  ak,
+		jti: uuid.NewString(),
 	}
 
 	for _, arg := range args {
@@ -59,18 +54,14 @@ func NewAppCredential(ak *AccessKey, args ...any) AppCredential {
 
 func (it *appCredential) AuthToken() string {
 
-	if it.jti == "" {
-		it.jti = uuid.NewString()
-	}
-
 	tn := time.Now().Unix()
 
-	it.Header = TokenHeader{
+	hdr := TokenHeader{
 		Alg: it.signer.Name(),
 		Kid: it.ak.Id,
 	}
 
-	it.Claims = AuthClaims{
+	claims := AuthClaims{
 		Iat: tn,
 		Exp: tn + appAuthExp,
 		// Nonce makes every minted token unique: the server records it on
@@ -79,17 +70,17 @@ func (it *appCredential) AuthToken() string {
 	}
 
 	if it.ak.Type == "App" {
-		it.Claims.Jti = it.jti
+		claims.Jti = it.jti
 	}
 
-	it.signingString = bytesEncode(jsonEncode(it.Header)) + "." +
-		bytesEncode(jsonEncode(it.Claims))
+	signingString := bytesEncode(jsonEncode(hdr)) + "." +
+		bytesEncode(jsonEncode(claims))
 
-	bs, _ := it.signer.Sign(it.signingString, []byte(it.ak.Secret))
+	bs, _ := it.signer.Sign(signingString, []byte(it.ak.Secret))
 
-	it.signString = bytesEncode(bs)
+	signString := bytesEncode(bs)
 
-	return it.signingString + "." + it.signString
+	return signingString + "." + signString
 }
 
 type appValidator struct {

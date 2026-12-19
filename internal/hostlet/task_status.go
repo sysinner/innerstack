@@ -167,7 +167,10 @@ func statusRefresh() error {
 	}
 
 	// Container driver info
-	for _, drv := range ctrDrivers {
+	ctrDriverMu.RLock()
+	drivers := append([]hostapi.Driver(nil), ctrDrivers...)
+	ctrDriverMu.RUnlock()
+	for _, drv := range drivers {
 		val, ok := hoststatus.StatusSet.Load(drv.Name())
 		if !ok {
 			continue

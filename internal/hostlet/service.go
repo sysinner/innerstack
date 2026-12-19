@@ -86,7 +86,8 @@ func (s *hostInternalServer) ContainerLogs(
 		return nil, fmt.Errorf("bad request: invalid container name")
 	}
 
-	if ctrDriver == nil {
+	drv := getCtrDriver()
+	if drv == nil {
 		return nil, fmt.Errorf("container driver not ready")
 	}
 
@@ -99,7 +100,7 @@ func (s *hostInternalServer) ContainerLogs(
 		tail = inapi.AppLogsTailMax
 	}
 
-	lines, err := ctrDriver.ContainerLogs(ctx, req.Container, tail, req.StartTime)
+	lines, err := drv.ContainerLogs(ctx, req.Container, tail, req.StartTime)
 	if err != nil {
 		return nil, err
 	}

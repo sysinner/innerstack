@@ -511,6 +511,17 @@ func (e *ReplicaStageEntry) SetInstant(name, msg string) {
 	e.stageName(name, msg, (*inapi.AppDeployStage).SetInstant)
 }
 
+// HasStage reports whether a child stage with the given name exists.
+// Safe for concurrent use.
+func (e *ReplicaStageEntry) HasStage(name string) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.Stage.Find(name) != nil
+}
+
 // MergeInagent replaces the inagent-owned children of this entry's stage
 // with the reported stages, and marks the entry dirty. Host-side children
 // are preserved. Safe for concurrent use.

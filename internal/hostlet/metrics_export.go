@@ -150,8 +150,9 @@ func renderHostletMetrics(w io.Writer) {
 // containerDriverName returns the active container driver name for label
 // purposes, or "" before the driver initialized.
 func containerDriverName() string {
-	if ctrDriver == nil {
+	drv := getCtrDriver()
+	if drv == nil {
 		return ""
 	}
-	return ctrDriver.Name()
+	return drv.Name()
 }
