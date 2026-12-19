@@ -143,11 +143,17 @@ namespace inagent {
                 // drop supplementary groups before switching gid/uid so the
                 // child does not retain the parent's (root) group membership.
                 gid_t gid_list[1] = {gid};
-                setgroups(1, gid_list);
-                setgid(gid);
+                if (setgroups(1, gid_list) != 0) {
+                    _exit(127);
+                }
+                if (setgid(gid) != 0) {
+                    _exit(127);
+                }
             }
             if (uid != 0) {
-                setuid(uid);
+                if (setuid(uid) != 0) {
+                    _exit(127);
+                }
             }
 
             // change directory. On failure, exit the same way an exec failure
