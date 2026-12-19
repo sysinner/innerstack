@@ -328,6 +328,12 @@ func extractPkgData(file string) error {
 	if pkg.Metadata == nil || pkg.Release == nil {
 		return fmt.Errorf("invalid package: missing metadata or release info")
 	}
+	if err := pkgbuild.MetadataValidate(pkg.Metadata); err != nil {
+		return fmt.Errorf("invalid package metadata: %w", err)
+	}
+	if err := pkgbuild.ReleaseValidate(pkg.Release); err != nil {
+		return fmt.Errorf("invalid package release: %w", err)
+	}
 
 	// Determine file extension based on compression format
 	ext := "tar"
@@ -345,6 +351,11 @@ func extractPkgData(file string) error {
 		pkg.Release.Os,
 		pkg.Release.Arch,
 	)
+	if filepath.Base(baseName) != baseName ||
+		strings.ContainsAny(baseName, `/\`) ||
+		strings.Contains(baseName, "..") {
+		return fmt.Errorf("invalid package output filename: %q", baseName)
+	}
 
 	// Create output file for data block
 	dataPath := fmt.Sprintf("%s.%s", baseName, ext)

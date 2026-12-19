@@ -346,3 +346,17 @@ func TestExtractIdempotent(t *testing.T) {
 		t.Errorf("bin/app2 link dest = %q, %v; want %q", dest, err, "app")
 	}
 }
+
+func TestExtractRejectsChainedSymlinkEscape(t *testing.T) {
+	ipkPath := filepath.Join(t.TempDir(), "chain.ipk")
+	writeIpk(t, ipkPath, "gzip", buildTar(t, []tarEntry{
+		{name: "a/b", typeflag: tar.TypeDir, mode: 0755},
+		{name: "a/b/c", typeflag: tar.TypeSymlink, mode: 0777, link: "../.."},
+		{name: "a/b/c/escape", typeflag: tar.TypeSymlink, mode: 0777, link: "../../../etc/passwd"},
+	}))
+
+	dir := filepath.Join(t.TempDir(), "out")
+	if err := Extract(ipkPath, dir); err == nil {
+		t.Fatal("Extract() expected chained symlink escape error, got nil")
+	}
+}

@@ -127,9 +127,34 @@ func Extract(ipkPath, targetDir string) error {
 	}
 	defer root.Close()
 
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		return fmt.Errorf("[pkgbuild.Extract] failed to resolve target symlinks: %w", err)
+	}
+
 	sep := string(os.PathSeparator)
-	withinTarget := func(p string) bool {
-		return p == absTarget || strings.HasPrefix(p, absTarget+sep)
+	withinDir := func(base, p string) bool {
+		return p == base || strings.HasPrefix(p, base+sep)
+	}
+	hasSymlinkAncestor := func(relDir string) bool {
+		if relDir == "." || relDir == "" {
+			return false
+		}
+		cur := ""
+		for _, part := range strings.Split(filepath.ToSlash(relDir), "/") {
+			if part == "" || part == "." {
+				continue
+			}
+			if cur == "" {
+				cur = part
+			} else {
+				cur = filepath.Join(cur, part)
+			}
+			if fi, err := root.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return true
+			}
+		}
+		return false
 	}
 
 	for {
@@ -185,13 +210,36 @@ func Extract(ipkPath, targetDir string) error {
 					header.Linkname,
 				)
 			}
+			parentDir := filepath.Dir(name)
+			// Reject symlink entries whose parent traverses an existing symlink
+			// so chained symlinks (e.g. a/b/c -> ../.., then a/b/c/esc -> ../../..)
+			// cannot smuggle a link pointing outside targetDir.
+			if hasSymlinkAncestor(parentDir) {
+				return fmt.Errorf(
+					"[pkgbuild.Extract] symlink through symlinked parent rejected: %s -> %s",
+					header.Name,
+					header.Linkname,
+				)
+			}
+			if parentDir != "." {
+				if err := root.MkdirAll(parentDir, 0755); err != nil {
+					return fmt.Errorf(
+						"[pkgbuild.Extract] failed to create parent directory for symlink %s: %w",
+						name,
+						err,
+					)
+				}
+			}
+			realParent, err := filepath.EvalSymlinks(filepath.Join(absTarget, parentDir))
+			if err != nil || !withinDir(realTarget, realParent) {
+				return fmt.Errorf("[pkgbuild.Extract] symlink parent escape detected: %s -> %s",
+					header.Name, header.Linkname)
+			}
 			// Root blocks writing through a symlink that leaves the target
 			// directory, but the created link itself must not point outside
 			// either.
-			resolved := filepath.Clean(
-				filepath.Join(absTarget, filepath.Dir(name), header.Linkname),
-			)
-			if !withinTarget(resolved) {
+			resolved := filepath.Clean(filepath.Join(realParent, header.Linkname))
+			if !withinDir(realTarget, resolved) {
 				return fmt.Errorf("[pkgbuild.Extract] symlink path traversal detected: %s -> %s",
 					header.Name, header.Linkname)
 			}
@@ -208,6 +256,14 @@ func Extract(ipkPath, targetDir string) error {
 			}
 			if err := root.Symlink(header.Linkname, name); err != nil {
 				return fmt.Errorf("[pkgbuild.Extract] failed to create symlink %s: %w", name, err)
+			}
+			// Verify the created symlink does not resolve outside realTarget via
+			// another pre-existing symlink (e.g. d/sub -> .., link -> d/sub/../etc).
+			if evalTarget, err := filepath.EvalSymlinks(filepath.Join(realTarget, name)); err == nil &&
+				!withinDir(realTarget, evalTarget) {
+				_ = root.Remove(name)
+				return fmt.Errorf("[pkgbuild.Extract] chained symlink escape detected: %s -> %s",
+					header.Name, header.Linkname)
 			}
 		}
 	}
