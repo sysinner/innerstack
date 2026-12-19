@@ -114,11 +114,12 @@ namespace inagent {
                 return;
             }
             for (auto it = src.begin(); it != src.end(); ++it) {
+                if (!it->first.IsScalar()) continue;
                 std::string k = it->first.as<std::string>();
                 if (it->second.IsMap() && target[k].IsMap()) {
                     yaml_merge(target[k], it->second);
                 } else {
-                    target[k] = it->second;
+                    target[k] = YAML::Clone(it->second);
                 }
             }
         }
@@ -133,22 +134,28 @@ namespace inagent {
             } catch (...) {
                 existing = YAML::Node(YAML::NodeType::Map);
             }
+            // Empty or comment-only YAML loads as Null (m_pNode == nullptr);
+            // materialize a Map node before merging so by-value yaml_merge
+            // writes into existing rather than a discarded local copy.
+            if (!existing.IsMap()) {
+                existing = YAML::Node(YAML::NodeType::Map);
+            }
 
             YAML::Node incoming;
             try {
                 incoming = YAML::Load(field_value);
+                yaml_merge(existing, incoming);
+                YAML::Emitter emitter;
+                emitter << existing;
+                if (!emitter.good()) return -1;
+                return util::write_file(target_file,
+                                        std::string(emitter.c_str()) + "\n",
+                                        0644)
+                           ? 0
+                           : -1;
             } catch (...) {
                 return -1;
             }
-
-            yaml_merge(existing, incoming);
-
-            YAML::Emitter emitter;
-            emitter << existing;
-            return util::write_file(target_file,
-                                    std::string(emitter.c_str()) + "\n", 0644)
-                       ? 0
-                       : -1;
         }
 
         static int merge_java_prop(const std::string& target_file,

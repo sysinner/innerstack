@@ -177,10 +177,6 @@ func (it *agentDaemonCommand) run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-var (
-	app inapi.AppReplicaInstance
-)
-
 func specRefresh() (*inapi.AppReplicaInstance, time.Duration, bool) {
 
 	dur := time.Duration(10e9)
@@ -192,33 +188,34 @@ func specRefresh() (*inapi.AppReplicaInstance, time.Duration, bool) {
 	}
 	defer fp.Close()
 
-	if err = json.NewDecoder(fp).Decode(&app); err != nil {
+	var loaded inapi.AppReplicaInstance
+	if err = json.NewDecoder(fp).Decode(&loaded); err != nil {
 		slog.Error(fmt.Sprintf("failed to decode app instance, err %s", err.Error()))
 		return nil, dur, false
 	}
 
-	if app.App == nil || app.App.Spec == nil ||
-		app.App.Spec.Resources == nil ||
-		app.App.Deploy == nil {
+	if loaded.App == nil || loaded.App.Spec == nil ||
+		loaded.App.Spec.Resources == nil ||
+		loaded.App.Deploy == nil {
 		slog.Error("app or spec/operate is nil in app instance config")
 		return nil, dur, false
 	}
 
-	for _, v := range app.App.Deploy.Replicas {
+	for _, v := range loaded.App.Deploy.Replicas {
 		if v.HostId != hostId || v.Id != repId {
 			continue
 		}
-		app.Replica = v
+		loaded.Replica = v
 		break
 	}
 
-	if app.Replica == nil {
+	if loaded.Replica == nil {
 		slog.Error("replica not found in app instance config")
 		return nil, dur, false
 	}
 
 	now := time.Now()
-	for _, t := range app.App.Spec.Tasks {
+	for _, t := range loaded.App.Spec.Tasks {
 		if t.Cron != "" {
 			if sched, err := task.CronParse(t.Cron); err == nil {
 				next := sched.Next(now)
@@ -229,5 +226,5 @@ func specRefresh() (*inapi.AppReplicaInstance, time.Duration, bool) {
 		}
 	}
 
-	return &app, dur, true
+	return &loaded, dur, true
 }

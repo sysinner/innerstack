@@ -110,7 +110,9 @@ namespace inagent {
 
                 try {
                     auto j = nlohmann::json::parse(content);
-                    j.get_to(app);
+                    model::AppReplicaInstance loaded;
+                    j.get_to(loaded);
+                    app = std::move(loaded);
                 } catch (const std::exception& e) {
                     log::error(std::string("failed to decode app instance: ") +
                                e.what());

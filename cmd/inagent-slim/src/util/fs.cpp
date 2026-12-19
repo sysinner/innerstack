@@ -3,9 +3,12 @@
 
 #include "util/fs.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -40,12 +43,35 @@ namespace inagent {
 
         bool write_file(const std::string& path, const std::string& content,
                         mode_t mode) {
-            std::ofstream ofs(
-                path, std::ios::out | std::ios::trunc | std::ios::binary);
-            if (!ofs.is_open()) return false;
-            ofs.write(content.data(), content.size());
-            ofs.close();
-            chmod(path.c_str(), mode);
+            std::string tmp = path + ".tmp." + std::to_string(getpid());
+            int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+            if (fd < 0) return false;
+
+            size_t off = 0;
+            while (off < content.size()) {
+                ssize_t n =
+                    ::write(fd, content.data() + off, content.size() - off);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    close(fd);
+                    unlink(tmp.c_str());
+                    return false;
+                }
+                if (n == 0) {
+                    close(fd);
+                    unlink(tmp.c_str());
+                    return false;
+                }
+                off += static_cast<size_t>(n);
+            }
+            if (fchmod(fd, mode) != 0 || fsync(fd) != 0 || close(fd) != 0) {
+                unlink(tmp.c_str());
+                return false;
+            }
+            if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+                unlink(tmp.c_str());
+                return false;
+            }
             return true;
         }
 
