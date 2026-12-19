@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -39,6 +40,13 @@ var AuthMgr = &AuthManager{
 // AuthManager manages access keys and provides gRPC authentication
 type AuthManager struct {
 	keyMgr *inauth.AccessKeyManager
+
+	// dbMu guards dbKeyIds across DB refreshes and key mutations
+	dbMu sync.Mutex
+
+	// dbKeyIds tracks DB-managed user key IDs loaded into keyMgr so
+	// deleted keys are evicted on failover refresh without touching config keys
+	dbKeyIds map[string]struct{}
 }
 
 func Setup() error {
@@ -147,6 +155,8 @@ func (s *grpcServerStreamWithContext) Context() context.Context {
 }
 
 // RefreshAccessKeysFromDB loads access keys from the database
+// RefreshAccessKeysFromDB loads access keys from the database, evicting any
+// previously loaded DB-managed keys that were disabled or deleted.
 func (am *AuthManager) RefreshAccessKeysFromDB() error {
 
 	if data.Zonelet == nil {
@@ -154,36 +164,51 @@ func (am *AuthManager) RefreshAccessKeysFromDB() error {
 	}
 
 	{
-		offset := inapi.NsZoneletAccessKey(config.Config.Zonelet.ZoneName, "")
-		rs := data.Zonelet.NewRanger(offset, append(offset, 0xff)).
-			SetLimit(1000).
-			Exec()
-			// kvgo default Limit is 10
-
-		for _, item := range rs.Items {
-			var key inauth.AccessKey
-			if err := item.JsonDecode(&key); err != nil {
-				slog.Warn("failed to decode access key", "error", err)
-				continue
+		seenActive := map[string]struct{}{}
+		pageToken := ""
+		for {
+			keys, next, err := am.AccessKeysOf("", pageToken, inapi.AccessKeyPageSizeMax)
+			if err != nil {
+				return fmt.Errorf("failed to scan access keys: %w", err)
 			}
-			if key.Id != "" && key.Secret != "" {
+			for _, key := range keys {
+				if key.Id == "" || key.Secret == "" {
+					continue
+				}
 				// Revoked keys (user disabled) stay in the DB for
 				// listing but must never authenticate again.
 				if key.State == inauth.AccessKey_State_Disable {
+					am.keyMgr.Del(key.Id)
 					continue
 				}
-				am.keyMgr.Set(&key)
+				am.keyMgr.Set(key)
+				seenActive[key.Id] = struct{}{}
 				slog.Debug("auth key loaded from db", "key_id", key.Id)
 			}
+			if next == "" {
+				break
+			}
+			pageToken = next
 		}
+
+		am.dbMu.Lock()
+		for oldID := range am.dbKeyIds {
+			if _, ok := seenActive[oldID]; !ok {
+				am.keyMgr.Del(oldID)
+			}
+		}
+		am.dbKeyIds = seenActive
+		am.dbMu.Unlock()
 	}
 
 	{
 		offset := inapi.NsHostInfo(config.Config.Zonelet.ZoneName, "")
-		rs := data.Zonelet.NewRanger(offset, append(offset, 0xff)).
+		rs := data.Zonelet.NewRanger(offset, append(bytes.Clone(offset), 0xff)).
 			SetLimit(inapi.Zonelet_MaxHosts).
 			Exec()
-			// kvgo default Limit is 10
+		if !rs.OK() && !rs.NotFound() {
+			return fmt.Errorf("failed to scan host keys: %w", rs.Error())
+		}
 
 		for _, item := range rs.Items {
 			var host inapi.Host
@@ -200,7 +225,7 @@ func (am *AuthManager) RefreshAccessKeysFromDB() error {
 					inapi.AuthScope_Package_Read,
 				}
 				ak.Type = inauth.AccessKey_Type_Host
-				AuthMgr.keyMgr.Set(ak)
+				am.keyMgr.Set(ak)
 
 				slog.Warn("load host access-key", "host_id", host.Id)
 			}
@@ -227,8 +252,14 @@ func (am *AuthManager) SaveAccessKey(key *inauth.AccessKey) error {
 		return errors.New("failed to save access key: " + rs.ErrorMessage())
 	}
 
-	// Update in-memory key manager
+	// Update in-memory key manager and track DB-managed key id
 	am.keyMgr.Set(key)
+	am.dbMu.Lock()
+	if am.dbKeyIds == nil {
+		am.dbKeyIds = map[string]struct{}{}
+	}
+	am.dbKeyIds[key.Id] = struct{}{}
+	am.dbMu.Unlock()
 
 	slog.Info("access key saved",
 		"key_id", key.Id,
@@ -275,6 +306,9 @@ func (am *AuthManager) DeleteAccessKey(keyId string) error {
 	}
 
 	am.keyMgr.Del(keyId)
+	am.dbMu.Lock()
+	delete(am.dbKeyIds, keyId)
+	am.dbMu.Unlock()
 
 	slog.Info("zonelet access key deleted", "key_id", keyId)
 
@@ -355,34 +389,42 @@ func (am *AuthManager) AccessKeysOf(
 // in-memory manager; enabling restores AccessKey_State_Active.
 func (am *AuthManager) SetUserKeysEnabled(userId string, enabled bool) error {
 
-	keys, _, err := am.AccessKeysOf(userId, "", inapi.AccessKeyPageSizeMax)
-	if err != nil {
-		return err
-	}
-
-	for _, key := range keys {
-
-		if enabled == (key.State != inauth.AccessKey_State_Disable) {
-			continue // already in the target state
+	pageToken := ""
+	for {
+		keys, next, err := am.AccessKeysOf(userId, pageToken, inapi.AccessKeyPageSizeMax)
+		if err != nil {
+			return err
 		}
 
-		if enabled {
-			key.State = inauth.AccessKey_State_Active
-		} else {
-			key.State = inauth.AccessKey_State_Disable
+		for _, key := range keys {
+
+			if enabled == (key.State != inauth.AccessKey_State_Disable) {
+				continue // already in the target state
+			}
+
+			if enabled {
+				key.State = inauth.AccessKey_State_Active
+			} else {
+				key.State = inauth.AccessKey_State_Disable
+			}
+
+			dbKey := inapi.NsZoneletAccessKey(config.Config.Zonelet.ZoneName, key.Id)
+			if rs := data.Zonelet.NewWriter(dbKey, key).Exec(); !rs.OK() {
+				return fmt.Errorf("failed to save access key %s: %s",
+					key.Id, rs.ErrorMessage())
+			}
+
+			if enabled {
+				am.keyMgr.Set(key)
+			} else {
+				am.keyMgr.Del(key.Id)
+			}
 		}
 
-		dbKey := inapi.NsZoneletAccessKey(config.Config.Zonelet.ZoneName, key.Id)
-		if rs := data.Zonelet.NewWriter(dbKey, key).Exec(); !rs.OK() {
-			return fmt.Errorf("failed to save access key %s: %s",
-				key.Id, rs.ErrorMessage())
+		if next == "" {
+			break
 		}
-
-		if enabled {
-			am.keyMgr.Set(key)
-		} else {
-			am.keyMgr.Del(key.Id)
-		}
+		pageToken = next
 	}
 
 	return nil

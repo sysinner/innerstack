@@ -92,16 +92,14 @@ func (s *zoneServer) UserSet(
 		item.Description = req.Description
 	}
 
-	// The key cascade runs before the user row is persisted: a failed
-	// cascade leaves the row at its old state, so a retry re-runs it
-	// (SetUserKeysEnabled skips keys already in the target state) instead
-	// of reporting success with keys stranded in the wrong state.
+	// Hold userKeysMu across both the key cascade and user row persistence so
+	// a concurrent AccessKeySet cannot observe the old active user row and
+	// mint a key after the disable cascade has already finished.
 	if existing == nil || existing.State != state {
 		userKeysMu.Lock()
-		err = auth.AuthMgr.SetUserKeysEnabled(
-			req.Name, state == inapi.UserStateActive)
-		userKeysMu.Unlock()
-		if err != nil {
+		defer userKeysMu.Unlock()
+		if err := auth.AuthMgr.SetUserKeysEnabled(
+			req.Name, state == inapi.UserStateActive); err != nil {
 			return nil, err
 		}
 	}
