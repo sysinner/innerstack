@@ -173,7 +173,7 @@ func (s *zoneServer) ZoneInfo(
 	}
 
 	if zoneNetMgr.IsReady() {
-		info.NetworkMap = zoneNetMgr.Map
+		info.NetworkMap = zoneNetMgr.Clone()
 	}
 
 	return info, nil

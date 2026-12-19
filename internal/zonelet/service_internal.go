@@ -99,9 +99,9 @@ func (s *zoneInternalServer) HostStatusUpdate(
 		}
 	}
 
-	// Attach zone network map if VPC is active
+	// Attach zone network map if VPC is active (deep copy to avoid concurrent map access)
 	if zoneNetMgr.IsReady() {
-		resp.ZoneNetworkMap = zoneNetMgr.Map
+		resp.ZoneNetworkMap = zoneNetMgr.Clone()
 	}
 
 	slog.Debug("zonelist update host status",

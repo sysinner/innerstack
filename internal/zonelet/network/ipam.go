@@ -58,6 +58,9 @@ func NewNetworkManager() *NetworkManager {
 func (nm *NetworkManager) Clone() *inapi.ZoneNetworkMap {
 	nm.mu.RLock()
 	defer nm.mu.RUnlock()
+	if nm.Map == nil {
+		return nil
+	}
 	return proto.Clone(nm.Map).(*inapi.ZoneNetworkMap)
 }
 
