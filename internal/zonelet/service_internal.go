@@ -162,7 +162,7 @@ func (s *zoneInternalServer) HostStatusUpdate(
 
 	// Merge hostlet-reported per-replica stage progress into AppDeploy.Stages.
 	if len(req.ReplicaStages) > 0 {
-		mergeHostReplicaStages(req.ReplicaStages)
+		mergeHostReplicaStages(req.Host.Id, req.ReplicaStages)
 	}
 
 	// Refresh the in-memory per-replica metrics cache. Runtime metrics are
@@ -171,6 +171,9 @@ func (s *zoneInternalServer) HostStatusUpdate(
 	// gone/rescheduled replicas do not linger.
 	if len(req.ReplicaMetrics) > 0 {
 		for name, m := range req.ReplicaMetrics {
+			if !hostOwnsContainer(req.Host.Id, name) {
+				continue
+			}
 			gReplicaMetrics.store(name, m)
 		}
 	}
@@ -179,18 +182,38 @@ func (s *zoneInternalServer) HostStatusUpdate(
 	return resp, nil
 }
 
+func hostOwnsReplica(app *appInstanceEntry, hostId string, replicaId uint32) bool {
+	if app == nil || app.Value == nil || app.Value.Deploy == nil {
+		return false
+	}
+	for _, rep := range app.Value.Deploy.Replicas {
+		if rep != nil && rep.Id == replicaId && rep.HostId == hostId {
+			return true
+		}
+	}
+	return false
+}
+
+func hostOwnsContainer(hostId, containerName string) bool {
+	instance, repId, ok := inapi.ParseContainerName(containerName)
+	if !ok {
+		return false
+	}
+	return hostOwnsReplica(gAppInstanceSet.Load(instance), hostId, repId)
+}
+
 // mergeHostReplicaStages merges hostlet-reported host-side stage nodes into
 // the matching per-replica stage subtree of each AppInstance. Zone-side
 // children (schedule, ipam_alloc, ...) are preserved; host-side children are
 // replaced by the report. The instance is flushed only when the subtree
 // actually changed, to avoid a kvgo write on every 3-second status poll.
-func mergeHostReplicaStages(reports []*inapi.HostReplicaStageReport) {
+func mergeHostReplicaStages(hostId string, reports []*inapi.HostReplicaStageReport) {
 	for _, rpt := range reports {
 		if rpt == nil || rpt.InstanceName == "" {
 			continue
 		}
 		app := gAppInstanceSet.Load(rpt.InstanceName)
-		if app == nil || app.Value == nil || app.Value.Deploy == nil {
+		if !hostOwnsReplica(app, hostId, rpt.ReplicaId) {
 			continue
 		}
 
@@ -212,10 +235,13 @@ func mergeHostReplicaStages(reports []*inapi.HostReplicaStageReport) {
 		})
 		// Apply reported relayed (host-side/inagent) stages. Discard stages
 		// based on a stale deploy revision (the meta they were recorded
-		// against has since changed).
+		// against has since changed) or non-relayed stage names.
 		curRev := app.Value.Deploy.Revision
 		for _, s := range rpt.Stages {
 			if s == nil || s.Name == "" {
+				continue
+			}
+			if _, isRelayed := inapi.AppDeployStageRelayedNames[s.Name]; !isRelayed {
 				continue
 			}
 			if s.Revision > 0 && curRev > 0 && s.Revision < curRev {

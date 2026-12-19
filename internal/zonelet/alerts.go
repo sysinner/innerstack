@@ -272,6 +272,10 @@ func alertsEvalHosts(now int64) {
 // this leader observed the container have no timestamps).
 func alertsEvalCrashloop(now int64) {
 
+	window := config.Config.Alerts.CrashloopWindowSec()
+	threshold := int(config.Config.Alerts.CrashloopRestartsV())
+	maxDelta := max(threshold+1, 1)
+
 	gReplicaMetrics.mu.RLock()
 	for name, m := range gReplicaMetrics.items {
 		instance, _, ok := inapi.ParseContainerName(name)
@@ -288,7 +292,11 @@ func alertsEvalCrashloop(now int64) {
 			tr.seen = true
 			tr.lastCount = m.RestartCount
 		case m.RestartCount > tr.lastCount:
-			for i := tr.lastCount; i < m.RestartCount; i++ {
+			delta := int(m.RestartCount - tr.lastCount)
+			if delta > maxDelta {
+				delta = maxDelta
+			}
+			for i := 0; i < delta; i++ {
 				tr.events = append(tr.events, now)
 			}
 			tr.lastCount = m.RestartCount
@@ -300,9 +308,6 @@ func alertsEvalCrashloop(now int64) {
 		}
 	}
 	gReplicaMetrics.mu.RUnlock()
-
-	window := config.Config.Alerts.CrashloopWindowSec()
-	threshold := int(config.Config.Alerts.CrashloopRestartsV())
 
 	for name, tr := range alertsRT.restarts {
 		if gAppInstanceSet.Load(tr.instance) != nil {
