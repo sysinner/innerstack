@@ -891,24 +891,22 @@ type ipLimiterEntry struct {
 	lastActive atomic.Int64
 }
 
-var ipLimiters sync.Map
+const maxIPLimiters = 65536
+
+var (
+	ipLimiters      sync.Map
+	ipLimiterCount  atomic.Int64
+	fallbackLimiter = rate.NewLimiter(rate.Limit(1<<20), 1<<20)
+)
 
 func ipAddress(r *http.Request) string {
-	// 客户端 IP
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-
-	// 如果有前端代理，取 X-Forwarded-For 或 X-Real-IP
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		ip = strings.Split(xff, ",")[0]
-	} else if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		ip = strings.Split(xri, ",")[0]
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
 	}
-
-	// 防止伪造
 	if pip := net.ParseIP(ip); pip == nil {
-		ip = "127.0.0.0"
+		return "127.0.0.0"
 	}
-
 	return ip
 }
 
@@ -967,39 +965,33 @@ func parseProxyTarget(backend string) (*url.URL, error) {
 }
 
 func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = reverseProxyTransport
-	baseDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		baseDirector(req)
+	proxy := &httputil.ReverseProxy{
+		Transport: reverseProxyTransport,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			// Preserve original client Host header ($http_host).
+			pr.Out.Host = pr.In.Host
 
-		// Host ($http_host): NewSingleHostReverseProxy leaves req.Host intact,
-		// which carries the original client Host header, so no override is needed.
+			// Strip spoofed client forwarding headers and set X-Forwarded-*.
+			pr.SetXForwarded()
 
-		clientIP := req.RemoteAddr
-		if host, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
-			clientIP = host
-		}
+			clientIP := pr.In.RemoteAddr
+			if host, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+				clientIP = host
+			}
+			pr.Out.Header.Set("X-Real-IP", clientIP)
 
-		// X-Real-IP ($remote_addr)
-		req.Header.Set("X-Real-IP", clientIP)
-
-		// X-Forwarded-For ($proxy_add_x_forwarded_for) is appended by
-		// ReverseProxy itself.
-
-		// X-Forwarded-Proto ($scheme)
-		if req.TLS != nil {
-			req.Header.Set("X-Forwarded-Proto", "https")
-		} else {
-			req.Header.Set("X-Forwarded-Proto", "http")
-		}
-	}
-
-	// Log upstream dial failures; the default writes a bare unlogged 502.
-	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
-		slog.Warn("proxy upstream fail",
-			"target", target.Host, "path", req.URL.Path, "err", err.Error())
-		rw.WriteHeader(http.StatusBadGateway)
+			if pr.In.TLS != nil {
+				pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			} else {
+				pr.Out.Header.Set("X-Forwarded-Proto", "http")
+			}
+		},
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			slog.Warn("proxy upstream fail",
+				"target", target.Host, "path", req.URL.Path, "err", err.Error())
+			rw.WriteHeader(http.StatusBadGateway)
+		},
 	}
 
 	return proxy
@@ -1014,11 +1006,21 @@ func ipLimiter(ip string) *rate.Limiter {
 		return entry.limiter
 	}
 
+	if ipLimiterCount.Load() >= maxIPLimiters {
+		return fallbackLimiter
+	}
+
 	entry := &ipLimiterEntry{
 		limiter: rate.NewLimiter(rate.Limit(cfg.Limit.Rate), int(cfg.Limit.Burst)),
 	}
 	entry.lastActive.Store(now)
-	ipLimiters.Store(ip, entry)
+	actual, loaded := ipLimiters.LoadOrStore(ip, entry)
+	if loaded {
+		existing := actual.(*ipLimiterEntry)
+		existing.lastActive.Store(now)
+		return existing.limiter
+	}
+	ipLimiterCount.Add(1)
 	return entry.limiter
 }
 
@@ -1039,7 +1041,9 @@ func ipLimiterCleaner() {
 			ipLimiters.Range(func(key, value any) bool {
 				entry := value.(*ipLimiterEntry)
 				if entry.lastActive.Load() < ttl {
-					ipLimiters.Delete(key)
+					if _, deleted := ipLimiters.LoadAndDelete(key); deleted {
+						ipLimiterCount.Add(-1)
+					}
 					count++
 				}
 				return true
@@ -1609,11 +1613,41 @@ func upgradeRequestType(h http.Header) string {
 // tunnelResponseWriter exposes Hijack (the pipeline writers do not) so
 // ReverseProxy can switch protocols, and enables TCP keepalive: ReverseProxy
 // clears all deadlines after hijacking, so nothing else bounds the tunnel.
+// For non-upgraded responses (upstream ignored Upgrade and returned plain HTTP),
+// Write enforces WriteByteTimeout, rate limit, and MaxRespSize so spoofed
+// Upgrade headers cannot bypass gateway limits.
 type tunnelResponseWriter struct {
 	http.ResponseWriter
+
+	written int64
+
+	sizeLimit int64
+
+	writeTimeout time.Duration
+
+	limiter *rate.Limiter
+
+	ctx context.Context
 }
 
-func (w tunnelResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (w *tunnelResponseWriter) Write(p []byte) (int, error) {
+	if w.sizeLimit > 0 && w.written+int64(len(p)) > w.sizeLimit {
+		return 0, http.ErrAbortHandler
+	}
+	if w.limiter != nil && w.ctx != nil && len(p) > 0 {
+		if err := w.limiter.WaitN(w.ctx, min(len(p), w.limiter.Burst())); err != nil {
+			return 0, err
+		}
+	}
+	if w.writeTimeout > 0 {
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(w.writeTimeout))
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.written += int64(n)
+	return n, err
+}
+
+func (w *tunnelResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	hj, ok := w.ResponseWriter.(http.Hijacker)
 	if !ok {
 		return nil, nil, errors.New("ResponseWriter does not support Hijack")
@@ -1677,7 +1711,14 @@ func proxyTunnelServe(w http.ResponseWriter, r *http.Request, urlPath string) bo
 	}
 
 	// ServeHTTP blocks for the tunnel lifetime.
-	rp.ServeHTTP(tunnelResponseWriter{w}, r)
+	tw := &tunnelResponseWriter{
+		ResponseWriter: w,
+		sizeLimit:      cfg.Server.MaxRespSize,
+		writeTimeout:   time.Duration(cfg.Server.WriteByteTimeout) * time.Second,
+		limiter:        ipLimiter(ipAddress(r)),
+		ctx:            r.Context(),
+	}
+	rp.ServeHTTP(tw, r)
 	return true
 }
 

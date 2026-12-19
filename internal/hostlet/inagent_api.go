@@ -61,6 +61,14 @@ func httpsrvInagentStatus(ctx httpsrv.Ctx) error {
 			JSON(map[string]string{"error": "method not allowed"})
 	}
 
+	secret := ctx.Header("X-Secret-Key")
+	if secret == "" {
+		return ctx.Status(http.StatusUnauthorized).
+			JSON(map[string]string{"error": "unauthorized"})
+	}
+
+	ctx.Request().Body = http.MaxBytesReader(nil, ctx.Request().Body, 256<<10)
+
 	var report inapi.InagentStatusReport
 	if err := ctx.Bind(&report); err != nil {
 		slog.Warn("inagent status: bad request", "err", err)
@@ -68,7 +76,7 @@ func httpsrvInagentStatus(ctx httpsrv.Ctx) error {
 			JSON(map[string]string{"error": "bad request"})
 	}
 
-	code, msg := mergeInagentStatus(&report, ctx.Header("X-Secret-Key"))
+	code, msg := mergeInagentStatus(&report, secret)
 	if code == http.StatusOK {
 		slog.Debug("inagent status report merged",
 			"instance", report.InstanceName, "replica", report.ReplicaId,

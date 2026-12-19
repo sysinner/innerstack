@@ -160,8 +160,8 @@ func showPkgInfo(file string, showJson bool) error {
 
 	// Read header length from bytes 4-7
 	headerLen := binary.LittleEndian.Uint32(headerPrefix[4:8])
-	if int64(8+headerLen) > fileSize {
-		return fmt.Errorf("invalid ipk file %s: header length exceeds file size", file)
+	if headerLen == 0 || headerLen > pkgbuild.PackageHeaderMaxSize || 8+int64(headerLen) > fileSize {
+		return fmt.Errorf("invalid ipk file %s: invalid header length %d", file, headerLen)
 	}
 
 	// Read only the header portion into memory
@@ -309,8 +309,8 @@ func extractPkgData(file string) error {
 
 	// Read header length
 	headerLen := binary.LittleEndian.Uint32(headerPrefix[4:8])
-	if int64(8+headerLen) > fileSize {
-		return fmt.Errorf("invalid ipk file %s: header length exceeds file size", file)
+	if headerLen == 0 || headerLen > pkgbuild.PackageHeaderMaxSize || 8+int64(headerLen) > fileSize {
+		return fmt.Errorf("invalid ipk file %s: invalid header length %d", file, headerLen)
 	}
 
 	// Read only the header portion into memory

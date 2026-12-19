@@ -135,10 +135,21 @@ func AuthFailure(
 
 	now := time.Now().Unix()
 
-	kid := credentialKid(ctx)
-	k := kid + "\x00" + method + "\x00" + codes.Unauthenticated.String()
+	kid := truncateString(credentialKid(ctx), 64)
+	suffix := "\x00" + method + "\x00" + codes.Unauthenticated.String()
+	kidKey := kid + suffix
 
 	Mgr.authFailures.mu.Lock()
+
+	// Use per-kid bucketing only for known (claimed) keys or already-tracked
+	// entries; unknown unauthenticated kids collapse into a shared bucket so
+	// random kids cannot cause unbounded map growth or audit flooding.
+	k := "<unknown>" + suffix
+	if claimed != nil && kid != "" {
+		k = kidKey
+	} else if kid != "" && Mgr.authFailures.items[kidKey] != nil {
+		k = kidKey
+	}
 
 	if e := Mgr.authFailures.items[k]; e != nil && now-e.window < authFailureWindowSec {
 		e.suppressed++
@@ -149,6 +160,18 @@ func AuthFailure(
 	var suppressed int32
 	if e := Mgr.authFailures.items[k]; e != nil {
 		suppressed = e.suppressed
+	}
+
+	if len(Mgr.authFailures.items) >= authFailureMaxEntries {
+		Mgr.authFailures.sweepLocked(now)
+	}
+	if len(Mgr.authFailures.items) >= authFailureMaxEntries {
+		k = "<overflow>\x00" + codes.Unauthenticated.String()
+		if e := Mgr.authFailures.items[k]; e != nil && now-e.window < authFailureWindowSec {
+			e.suppressed++
+			Mgr.authFailures.mu.Unlock()
+			return
+		}
 	}
 
 	Mgr.authFailures.items[k] = &authFailureEntry{window: now}
@@ -184,6 +207,8 @@ type authFailureEntry struct {
 	window     int64 // unix seconds of the last emitted record
 	suppressed int32 // failures accumulated since that record
 }
+
+const authFailureMaxEntries = 4096
 
 type authFailureCache struct {
 	mu      sync.Mutex

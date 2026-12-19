@@ -975,6 +975,7 @@ func containerDeleteRefresh(app *inapi.AppInstance) {
 		}
 
 		archiveContainerDir(repInstance)
+		hoststatus.Active.DeleteSecretKey(repInstance.ContainerName())
 	}
 
 	if !failed {
@@ -1178,6 +1179,7 @@ func containerOrphanSweep() {
 					"container", name, "error", err)
 			} else {
 				archiveContainerDirByName(name)
+				hoststatus.Active.DeleteSecretKey(name)
 				hoststatus.Active.ClearOrphan(name)
 				dirty = true
 				slog.Warn("orphan container removed and archived",

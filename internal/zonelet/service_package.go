@@ -98,6 +98,14 @@ func (s *zoneServer) PackagePush(
 		if req.Package.File == nil || req.Package.File.Size <= 0 {
 			return nil, errors.New("package file size is required")
 		}
+		if req.Package.File.Size > inapi.PackageMaxSize || req.Package.File.Size != req.TotalSize {
+			return nil, fmt.Errorf(
+				"package file size %d does not match total_size %d or exceeds maximum %d",
+				req.Package.File.Size,
+				req.TotalSize,
+				inapi.PackageMaxSize,
+			)
+		}
 
 		if req.ChunkSize != inapi.PackageFileChunkSizeDefault {
 			return nil, fmt.Errorf("invalid chunk size %d ", req.ChunkSize)

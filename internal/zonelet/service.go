@@ -39,9 +39,12 @@ import (
 // uploadMutex provides per-package mutex for concurrent upload protection
 var uploadMutex sync.Map // map[string]*sync.Mutex
 
-// calcTotalChunks calculates total chunks from file size and chunk size
+// calcTotalChunks calculates total chunks from file size and chunk size without int64 overflow
 func calcTotalChunks(totalSize, chunkSize int64) int64 {
-	return (totalSize + chunkSize - 1) / chunkSize
+	if totalSize <= 0 || chunkSize <= 0 {
+		return 0
+	}
+	return (totalSize-1)/chunkSize + 1
 }
 
 // authAllow enforces an access scope; the gRPC PermissionDenied error lets

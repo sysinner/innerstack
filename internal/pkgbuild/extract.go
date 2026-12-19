@@ -30,6 +30,10 @@ import (
 	"github.com/sysinner/innerstack/v2/pkg/inapi"
 )
 
+// PackageHeaderMaxSize caps the JSON header block size in an .ipk file to
+// prevent OOM allocations on malformed or malicious inputs.
+const PackageHeaderMaxSize = 4 << 20
+
 // Extract reads an .ipk package file and writes its contents into targetDir.
 //
 // IPK file format (mirrors Builder.writeIPK):
@@ -68,6 +72,9 @@ func Extract(ipkPath, targetDir string) error {
 	var headerLen uint32
 	if err := binary.Read(f, binary.LittleEndian, &headerLen); err != nil {
 		return fmt.Errorf("[pkgbuild.Extract] failed to read header length: %w", err)
+	}
+	if headerLen == 0 || headerLen > PackageHeaderMaxSize {
+		return fmt.Errorf("[pkgbuild.Extract] invalid header length: %d", headerLen)
 	}
 
 	// Read the JSON header block.

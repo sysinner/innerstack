@@ -17,6 +17,7 @@ package hostlet
 import (
 	_ "embed"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -48,13 +49,16 @@ func hostActiveConfigPath() string {
 // survive a hostlet restart. Failures are logged but non-fatal: a stale
 // file only risks a spurious recreate on the next restart.
 func saveHostActiveConfig() {
+	p := hostActiveConfigPath()
 	if err := inutil.JsonEncodeToFileIndent(
-		hostActiveConfigPath(),
+		p,
 		&hoststatus.Active,
-		0644,
+		0600,
 	); err != nil {
 		slog.Warn("hostlet active config save failed", "error", err)
+		return
 	}
+	_ = os.Chmod(p, 0600)
 }
 
 var once sync.Once

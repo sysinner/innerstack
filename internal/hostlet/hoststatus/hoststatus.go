@@ -528,6 +528,9 @@ func (e *ReplicaStageEntry) MergeInagent(stages []*inapi.AppDeployStage) {
 		if s == nil || s.Name == "" {
 			continue
 		}
+		if _, allowed := inapi.AppDeployStageInagentNames[s.Name]; !allowed {
+			continue
+		}
 		// Discard stages based on a stale deploy revision.
 		if s.Revision > 0 && e.Revision > 0 && s.Revision < e.Revision {
 			continue

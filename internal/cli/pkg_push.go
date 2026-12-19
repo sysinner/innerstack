@@ -233,6 +233,9 @@ func readIPKPackage(path string) (*inapi.Package, error) {
 	if err := binary.Read(file, binary.LittleEndian, &headerLen); err != nil {
 		return nil, fmt.Errorf("failed to read header length: %w", err)
 	}
+	if headerLen == 0 || headerLen > pkgbuild.PackageHeaderMaxSize {
+		return nil, fmt.Errorf("invalid ipk header length: %d", headerLen)
+	}
 
 	// Read header block (JSON format)
 	headerBytes := make([]byte, headerLen)
