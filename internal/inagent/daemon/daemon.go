@@ -134,6 +134,7 @@ func (it *agentDaemonCommand) run(cmd *cobra.Command, args []string) error {
 		orphanReaper := time.NewTicker(1e9)
 		defer tr.Stop()
 		defer orphanReaper.Stop()
+		var lastEndpoint *inapi.HostletStatusEndpoint
 		for {
 			select {
 			case <-signals.Done():
@@ -141,12 +142,14 @@ func (it *agentDaemonCommand) run(cmd *cobra.Command, args []string) error {
 					slog.Warn(fmt.Sprintf("task [*] kill failed, err %s", err.Error()))
 				}
 				task.ReapOrphans()
+				return
 
 			case <-orphanReaper.C:
 				task.ReapOrphans()
 
 			case <-tr.C:
 				if app, dur, ok := specRefresh(); ok {
+					lastEndpoint = app.HostletEndpoint
 					if app.App != nil && app.App.Deploy != nil {
 						status.SetRevision(app.App.Deploy.Revision)
 					}
@@ -162,7 +165,7 @@ func (it *agentDaemonCommand) run(cmd *cobra.Command, args []string) error {
 					tr.Reset(dur)
 				} else {
 					status.SetSpecLoad(inapi.AppStageStateFailed, "spec refresh failed")
-					status.Flush(app.HostletEndpoint, appName, repId)
+					status.Flush(lastEndpoint, appName, repId)
 					tr.Reset(10e9)
 				}
 			}
