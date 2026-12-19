@@ -24,7 +24,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/sysinner/innerstack/v2/internal/data"
@@ -112,11 +111,9 @@ func (s *zoneServer) PackagePush(
 		}
 	}
 
-	// Get or create per-package mutex
-	muI, _ := uploadMutex.LoadOrStore(req.Id, &sync.Mutex{})
-	mu := muI.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
+	// Serialize concurrent push/delete operations for this package ID.
+	unlock := pkgLocks.Lock(req.Id)
+	defer unlock()
 
 	var (
 		infoKey = inapi.NsPackageInfo(req.Id)
@@ -254,9 +251,6 @@ func (s *zoneServer) PackagePush(
 
 		pkg.File.UploadedChunks = nil
 
-		// Clean up upload mutex since upload is complete
-		uploadMutex.Delete(req.Id)
-
 		slog.Warn("zonelet package-push complete",
 			"package_id", req.Id,
 			"size", pkg.File.Size,
@@ -351,10 +345,9 @@ func (s *zoneServer) PackageDelete(
 		return nil, errors.New("id is required")
 	}
 
-	// Check if there's an ongoing upload for this package
-	if _, ok := uploadMutex.Load(req.Id); ok {
-		return nil, errors.New("package is being uploaded, please retry later")
-	}
+	// Serialize deletion against any concurrent push for this package ID.
+	unlock := pkgLocks.Lock(req.Id)
+	defer unlock()
 
 	infoKey := inapi.NsPackageInfo(req.Id)
 

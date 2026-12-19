@@ -36,8 +36,47 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 )
 
-// uploadMutex provides per-package mutex for concurrent upload protection
-var uploadMutex sync.Map // map[string]*sync.Mutex
+// keyedLockMap provides reference-counted per-key mutexes that are evicted
+// automatically once no goroutines hold or wait on a key.
+type keyedLockEntry struct {
+	mu sync.Mutex
+
+	refs int
+}
+
+type keyedLockMap struct {
+	mu sync.Mutex
+
+	items map[string]*keyedLockEntry
+}
+
+func (m *keyedLockMap) Lock(key string) func() {
+	m.mu.Lock()
+	if m.items == nil {
+		m.items = map[string]*keyedLockEntry{}
+	}
+	e, ok := m.items[key]
+	if !ok {
+		e = &keyedLockEntry{}
+		m.items[key] = e
+	}
+	e.refs++
+	m.mu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		m.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(m.items, key)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// pkgLocks serializes concurrent PackagePush and PackageDelete operations per package ID.
+var pkgLocks keyedLockMap
 
 // calcTotalChunks calculates total chunks from file size and chunk size without int64 overflow
 func calcTotalChunks(totalSize, chunkSize int64) int64 {
