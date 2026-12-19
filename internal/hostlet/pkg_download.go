@@ -217,9 +217,21 @@ func PackageDownload(pkgRef *inapi.AppSpecPackage) (string, error) {
 		"package_id", pkgId,
 		"ipk_file", ipkFile)
 
-	// Extract the package archive into the install directory.
-	if err := pkgbuild.Extract(ipkFile, installPath); err != nil {
+	// Extract atomically via a sibling staging directory so a partial/failed
+	// extraction never leaves a poisoned installPath on disk.
+	tmpInstall, err := os.MkdirTemp(path.Dir(installPath), path.Base(installPath)+".tmp.*")
+	if err != nil {
+		return "", fmt.Errorf("[PackageDownload] failed to create staging dir: %w", err)
+	}
+	if err := pkgbuild.Extract(ipkFile, tmpInstall); err != nil {
+		_ = os.RemoveAll(tmpInstall)
 		return "", fmt.Errorf("[PackageDownload] failed to extract package: %w", err)
+	}
+	if err := os.Rename(tmpInstall, installPath); err != nil {
+		_ = os.RemoveAll(tmpInstall)
+		if _, statErr := os.Stat(installPath); statErr != nil {
+			return "", fmt.Errorf("[PackageDownload] failed to publish install dir: %w", err)
+		}
 	}
 
 	slog.Info("package ready",
