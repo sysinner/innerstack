@@ -84,9 +84,10 @@ func (p *ContainerPath) HomeDir() string {
 	return path.Join(p.ContainerBaseDir(), "home")
 }
 
-// InnerStackDir returns the innerstack directory on host
+// InnerStackDir returns the innerstack directory on host, isolated outside
+// the container-writable HomeDir and bind-mounted read-only into the container.
 func (p *ContainerPath) InnerStackDir() string {
-	return path.Join(p.HomeDir(), "action", ".innerstack")
+	return path.Join(p.ContainerBaseDir(), ".innerstack")
 }
 
 // AppReplicaFile returns the app replica json file path on host

@@ -51,15 +51,18 @@ if [ ! -f "$AGENT_BIN" ]; then
     exit 1
 fi
 
-chmod +x "$AGENT_BIN"
+[ -x "$AGENT_BIN" ] || chmod +x "$AGENT_BIN"
 
 # Best-effort ownership fixup. $HOME_DIR and $OPT_DIR are bind-mounted from
 # the host and may contain entries the container cannot re-own (macOS
-# VirtioFS, userns-remap, NFS root-squash).
-# On a normal Linux host this chown fully succeeds; where it
-# cannot, a single unchownable entry must not abort container startup, so
-# failures are tolerated and silenced.
-chown -R "$TARGET_USER":"$TARGET_USER" "$HOME_DIR" 2>/dev/null || true
+# VirtioFS, userns-remap, NFS root-squash). Skip .innerstack which is
+# mounted read-only from the host.
+chown "$TARGET_USER":"$TARGET_USER" "$HOME_DIR" 2>/dev/null || true
+for entry in "$HOME_DIR"/* "$HOME_DIR"/.[!.]* "$HOME_DIR"/..?*; do
+    [ -e "$entry" ] || continue
+    [ "$entry" = "$HOME_DIR/.innerstack" ] && continue
+    chown -R "$TARGET_USER":"$TARGET_USER" "$entry" 2>/dev/null || true
+done
 chown -R "$TARGET_USER":"$TARGET_USER" "$OPT_DIR" 2>/dev/null || true
 
 # 4. Final Execution with Signal Propagation

@@ -15,9 +15,11 @@
 package hostlet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -33,7 +35,6 @@ import (
 	"github.com/sysinner/innerstack/v2/internal/hostlet/docker"
 	"github.com/sysinner/innerstack/v2/internal/hostlet/hostapi"
 	"github.com/sysinner/innerstack/v2/internal/hostlet/hoststatus"
-	"github.com/sysinner/innerstack/v2/internal/inutil"
 	"github.com/sysinner/innerstack/v2/pkg/inapi"
 )
 
@@ -1210,49 +1211,152 @@ func containerAppInstanceSync(rep *inapi.AppReplicaInstance) {
 	}
 
 	appPaths := hostapi.NewContainerPath(appBasePath, rep.ContainerName())
-	appInstancePath := appPaths.AppReplicaFile()
+	innerStackPath := appPaths.InnerStackDir()
 
 	ensureHostletEndpoint(rep)
 
-	// Read existing file content
-	existingData, err := os.ReadFile(appInstancePath)
-	if err != nil {
-		// File does not exist yet, write it
-		if os.IsNotExist(err) {
-			if writeErr := inutil.JsonEncodeToFileIndent(
-				appInstancePath,
-				rep,
-				0644,
-			); writeErr != nil {
-				slog.Warn("app_replica.json create failed",
-					"path", appInstancePath, "err", writeErr.Error())
-			}
-		}
-		return
-	}
-
-	// Encode current in-memory state
-	newData, err := json.Marshal(rep)
+	// Encode current in-memory state (indented to match on-disk format)
+	newData, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		slog.Warn("app_replica.json marshal failed", "err", err.Error())
 		return
 	}
 
-	// Compare: only write if content changed to minimize unnecessary disk I/O
-	if string(existingData) == string(newData) {
+	// Read existing file content safely via os.Root (no symlink/FIFO/OOM)
+	existingData, err := readInnerStackRegularFile(innerStackPath, "app_replica.json", maxAppReplicaFileBytes)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if writeErr := writeInnerStackFileAtomic(innerStackPath, "app_replica.json", newData, 0644); writeErr != nil {
+				slog.Warn("app_replica.json create failed",
+					"path", appPaths.AppReplicaFile(), "err", writeErr.Error())
+			}
+		} else {
+			slog.Warn("app_replica.json read failed",
+				"path", appPaths.AppReplicaFile(), "err", err.Error())
+		}
 		return
 	}
 
-	if err := inutil.JsonEncodeToFileIndent(appInstancePath, rep, 0644); err != nil {
+	// Compare: only write if content changed to minimize unnecessary disk I/O
+	if bytes.Equal(existingData, newData) {
+		return
+	}
+
+	if err := writeInnerStackFileAtomic(innerStackPath, "app_replica.json", newData, 0644); err != nil {
 		slog.Warn("app_replica.json update failed",
-			"path", appInstancePath, "err", err.Error())
+			"path", appPaths.AppReplicaFile(), "err", err.Error())
 		return
 	}
 
 	slog.Info("app_replica.json updated for AppSpec sync",
 		"app", rep.App.InstanceName(),
 		"container", rep.ContainerName(),
-		"path", appInstancePath)
+		"path", appPaths.AppReplicaFile())
+}
+
+const maxAppReplicaFileBytes = 4 << 20
+
+func readInnerStackRegularFile(dir, name string, maxBytes int64) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("non-regular file rejected: %s", name)
+	}
+
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds max size %d", name, maxBytes)
+	}
+	return data, nil
+}
+
+func writeInnerStackFileAtomic(dir, name string, data []byte, perm os.FileMode) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	tmpName := name + ".tmp"
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := root.Rename(tmpName, name); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func copyInnerStackFileAtomic(dir, name, srcPath string, perm os.FileMode) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	tmpName := name + ".tmp"
+	dst, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := dst.Chmod(perm); err != nil {
+		dst.Close()
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := root.Rename(tmpName, name); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // provisionInnerStack writes the bind-mounted .innerstack files for a
@@ -1280,7 +1384,10 @@ func provisionInnerStack(rep *inapi.AppReplicaInstance) error {
 	// app_replica.json: non-fatal on failure.
 	appInstancePath := appPaths.AppReplicaFile()
 	ensureHostletEndpoint(rep)
-	if err := inutil.JsonEncodeToFileIndent(appInstancePath, rep, 0644); err != nil {
+	if raw, err := json.MarshalIndent(rep, "", "  "); err != nil {
+		slog.Warn("app_replica.json marshal failed",
+			"path", appInstancePath, "err", err.Error())
+	} else if err := writeInnerStackFileAtomic(innerStackPath, "app_replica.json", raw, 0644); err != nil {
 		slog.Warn("app_replica.json create failed",
 			"path", appInstancePath, "err", err.Error())
 	} else {
@@ -1289,7 +1396,7 @@ func provisionInnerStack(rep *inapi.AppReplicaInstance) error {
 
 	// ininit script (embedded). Required by the container entrypoint.
 	ininitPath := appPaths.IninitFile()
-	if err := os.WriteFile(ininitPath, ininitScript, 0755); err != nil {
+	if err := writeInnerStackFileAtomic(innerStackPath, "ininit", ininitScript, 0755); err != nil {
 		return fmt.Errorf("[provisionInnerStack] write ininit script failed: %w", err)
 	}
 	slog.Debug("ininit script written", "path", ininitPath)
@@ -1323,7 +1430,7 @@ func provisionInnerStack(rep *inapi.AppReplicaInstance) error {
 			err,
 		)
 	}
-	if _, err := exec.Command("install", srcInagentPath, inagentPath).Output(); err != nil {
+	if err := copyInnerStackFileAtomic(innerStackPath, "inagent", srcInagentPath, 0755); err != nil {
 		return fmt.Errorf("[provisionInnerStack] copy inagent binary failed: %w", err)
 	}
 	slog.Debug("inagent binary copied",
@@ -1342,7 +1449,7 @@ func readAppliedRevisionFromDisk(rep *inapi.AppReplicaInstance) (uint64, bool) {
 		return 0, false
 	}
 	appPaths := hostapi.NewContainerPath(appBasePath, rep.ContainerName())
-	data, err := os.ReadFile(appPaths.AppReplicaFile())
+	data, err := readInnerStackRegularFile(appPaths.InnerStackDir(), "app_replica.json", maxAppReplicaFileBytes)
 	if err != nil {
 		return 0, false
 	}
@@ -1477,6 +1584,16 @@ func containerCreate(rep *inapi.AppReplicaInstance) error {
 		if err := os.MkdirAll(homePath, 0755); err == nil {
 			opts.Mounts = append(opts.Mounts, hostapi.MountBind{
 				HostPath: homePath, ContainerPath: "/home", ReadOnly: false,
+			})
+		}
+
+		// Mount .innerstack read-only from isolated host dir outside /home
+		innerStackPath := appPaths.InnerStackDir()
+		if err := os.MkdirAll(innerStackPath, 0755); err == nil {
+			opts.Mounts = append(opts.Mounts, hostapi.MountBind{
+				HostPath:      innerStackPath,
+				ContainerPath: hostapi.InnerStackDir,
+				ReadOnly:      true,
 			})
 		}
 

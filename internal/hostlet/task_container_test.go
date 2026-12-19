@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"os"
 	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,6 +281,26 @@ func TestProvisionInnerStackUpdatesInagent(t *testing.T) {
 	}
 	if string(got) != "inagent-v2" {
 		t.Fatalf("inagent content = %q, want %q (not refreshed)", got, "inagent-v2")
+	}
+
+	// Verify .innerstack is isolated outside the container-writable HomeDir.
+	if strings.HasPrefix(appPaths.InnerStackDir(), appPaths.HomeDir()) {
+		t.Fatalf("InnerStackDir %q must be outside HomeDir %q", appPaths.InnerStackDir(), appPaths.HomeDir())
+	}
+
+	// Verify symlinked app_replica.json is rejected on read.
+	outside := path.Join(tmp, "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.Remove(appPaths.AppReplicaFile()); err != nil {
+		t.Fatalf("remove replica file: %v", err)
+	}
+	if err := os.Symlink(outside, appPaths.AppReplicaFile()); err != nil {
+		t.Fatalf("symlink replica file: %v", err)
+	}
+	if _, err := readInnerStackRegularFile(appPaths.InnerStackDir(), "app_replica.json", maxAppReplicaFileBytes); err == nil {
+		t.Fatalf("expected symlink read to fail")
 	}
 }
 
