@@ -85,15 +85,22 @@ func (s *zoneInternalServer) HostStatusUpdate(
 					"err", err.Error(),
 				)
 			} else {
-				host.PeerAddr = req.Host.PeerAddr
-				if rs := data.Zonelet.NewWriter(
+				updatedHost := proto.Clone(host).(*inapi.Host)
+				updatedHost.PeerAddr = req.Host.PeerAddr
+				w := data.Zonelet.NewWriter(
 					inapi.NsHostInfo(
 						config.Config.Zonelet.ZoneName,
-						host.Id,
+						updatedHost.Id,
 					),
-					host,
-				).Exec(); !rs.OK() {
+					updatedHost,
+				)
+				if val.Meta != nil && val.Meta.Version > 0 {
+					w.SetPrevVersion(val.Meta.Version)
+				}
+				if rs := w.Exec(); !rs.OK() {
 					return nil, rs.Error()
+				} else {
+					gHostSet.Store(updatedHost.Id, rs.Item().Meta, updatedHost)
 				}
 			}
 		}

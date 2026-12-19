@@ -148,6 +148,8 @@ func schedulerRefresh(forceRefresh bool) error {
 				inapi.NsHostInfo(config.Config.Zonelet.ZoneName, host.Id), &host).
 				SetPrevVersion(item.Meta.Version).Exec(); !rs.OK() {
 				return rs.Error()
+			} else {
+				gHostSet.Store(host.Id, rs.Item().Meta, &host)
 			}
 		}
 	}
@@ -224,13 +226,10 @@ func schedulerRefresh(forceRefresh bool) error {
 	// }
 
 	{
-		for hostId, ports := range hostPortMap {
-
-			item := gHostSet.Load(hostId)
-			if item == nil {
-				continue
-			}
+		var portSyncErr error
+		gHostSet.Iter(func(item *inapi.KvEntry) bool {
 			host := item.Value.(*inapi.Host)
+			ports := hostPortMap[host.Id]
 
 			if host.Deploy == nil {
 				host.Deploy = &inapi.HostDeploy{}
@@ -239,23 +238,28 @@ func schedulerRefresh(forceRefresh bool) error {
 			slices.Sort(host.Deploy.PortUsed)
 			slices.Sort(ports)
 			if slices.Compare(host.Deploy.PortUsed, ports) == 0 {
-				continue
+				return true
 			}
 
 			host.Deploy.PortUsed = ports
 			hostKey := inapi.NsHostInfo(config.Config.Zonelet.ZoneName, host.Id)
-			if rs := data.Zonelet.NewWriter(hostKey, host).SetPrevVersion(
-				item.Meta.Version).Exec(); !rs.OK() {
+			rs := data.Zonelet.NewWriter(hostKey, host).SetPrevVersion(
+				item.Meta.Version).Exec()
+			if !rs.OK() {
 				slog.Warn("scheduler update host port_used fail",
 					"host_id", host.Id,
 					"err", rs.ErrorMessage())
-				return rs.Error()
-			} else {
-				slog.Warn("scheduler update host port_used",
-					"host_id", host.Id,
-					"ports", ports)
-				item.Meta.Version = rs.Item().Meta.Version
+				portSyncErr = rs.Error()
+				return false
 			}
+			slog.Warn("scheduler update host port_used",
+				"host_id", host.Id,
+				"ports", ports)
+			gHostSet.Store(host.Id, rs.Item().Meta, host)
+			return true
+		})
+		if portSyncErr != nil {
+			return portSyncErr
 		}
 	}
 
@@ -296,7 +300,11 @@ func schedulerRefresh(forceRefresh bool) error {
 				}
 			}
 
-			if len(setPorts) == len(ports) {
+			if len(setPorts) != len(rep.ServicePorts) {
+				flush = true
+			}
+
+			if !flush && len(setPorts) == len(ports) {
 				continue
 			}
 
@@ -363,7 +371,7 @@ func schedulerRefresh(forceRefresh bool) error {
 					"err", rs.ErrorMessage())
 				return rs.Error()
 			} else {
-				kvHost.Meta = rs.Item().Meta
+				gHostSet.Store(host.Id, rs.Item().Meta, host)
 			}
 		}
 
@@ -669,7 +677,7 @@ func schedulerRefresh(forceRefresh bool) error {
 					"err", rs.ErrorMessage())
 				return rs.Error()
 			} else {
-				kvHost.Meta = rs.Item().Meta
+				gHostSet.Store(host.Id, rs.Item().Meta, host)
 			}
 
 			break
