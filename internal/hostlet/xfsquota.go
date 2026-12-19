@@ -579,6 +579,10 @@ func xfsQuotaRefresh() error {
 			}
 
 			ctrName := repInstance.ContainerName()
+			if !hostapi.ContainerNameValid.MatchString(ctrName) {
+				slog.Warn("xfsquota: invalid container name", "container", ctrName)
+				continue
+			}
 
 			// Verify the container base directory exists
 			appPaths := hostapi.NewContainerPath(config.Config.Hostlet.AppPath, ctrName)
@@ -611,15 +615,13 @@ func xfsQuotaRefresh() error {
 			}
 
 			// Initialize the project: assign container base directory to project ID
-			args := []string{
-				quotaCmd,
+			projectArgs := []string{
 				"-x",
 				"-c",
 				fmt.Sprintf("project -s -p %s %d", ctrDir, proj.Id),
 				proj.Mnt,
 			}
-			if out, err := exec.Command("sh", "-c", strings.Join(args, " ")+"\nexit 0\n").
-				CombinedOutput(); err != nil {
+			if out, err := exec.Command(quotaCmd, projectArgs...).CombinedOutput(); err != nil {
 				slog.Warn("xfsquota: project init failed",
 					"container", ctrName, "error", err, "output", string(out))
 				continue
@@ -629,15 +631,13 @@ func xfsQuotaRefresh() error {
 			}
 
 			// Set the quota limits (soft == hard)
-			args = []string{
-				quotaCmd,
+			limitArgs := []string{
 				"-x",
 				"-c",
-				fmt.Sprintf("\"limit -p bsoft=%d bhard=%d %d\"", volLimit, volLimit, proj.Id),
+				fmt.Sprintf("limit -p bsoft=%d bhard=%d %d", volLimit, volLimit, proj.Id),
 				proj.Mnt,
 			}
-			if out, err := exec.Command("sh", "-c", strings.Join(args, " ")+"\nexit 0\n").
-				CombinedOutput(); err != nil {
+			if out, err := exec.Command(quotaCmd, limitArgs...).CombinedOutput(); err != nil {
 				slog.Warn("xfsquota: limit set failed",
 					"container", ctrName, "error", err, "output", string(out))
 				continue
@@ -645,7 +645,7 @@ func xfsQuotaRefresh() error {
 			slog.Info("xfsquota: limit set",
 				"container", ctrName, "project_id", proj.Id,
 				"soft", volLimit, "hard", volLimit,
-				"args", strings.Join(args, " "))
+				"args", strings.Join(limitArgs, " "))
 
 			// Update in-memory state so next refresh cycle skips
 			proj.Soft = volLimit
