@@ -75,7 +75,10 @@ func Start() error {
 
 func (h *inServer) action(w dns.ResponseWriter, req *dns.Msg) {
 
-	if len(req.Question) < 1 || req.Question[0].Qtype != dns.TypeA {
+	if req.Response || req.Opcode != dns.OpcodeQuery ||
+		len(req.Question) < 1 ||
+		req.Question[0].Qtype != dns.TypeA ||
+		req.Question[0].Qclass != dns.ClassINET {
 		dns.HandleFailed(w, req)
 		return
 	}
@@ -99,7 +102,7 @@ func (h *inServer) action(w dns.ResponseWriter, req *dns.Msg) {
 		}
 
 		for _, ip := range ips {
-			a := &dns.A{rrHeader, ip}
+			a := &dns.A{Hdr: rrHeader, A: ip}
 			m.Answer = append(m.Answer, a)
 		}
 
