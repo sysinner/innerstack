@@ -268,9 +268,14 @@ func statusRefresh() error {
 	// Desired and are excluded from orphan detection while the soft-delete flow
 	// owns them).
 	desired := make(map[string]struct{}, len(resp.AppInstances)*2)
+	seenApps := make(map[string]struct{}, len(resp.AppInstances))
 	for _, app := range resp.AppInstances {
+		if app == nil {
+			continue
+		}
+		seenApps[app.InstanceName()] = struct{}{}
 		hoststatus.ActiveAppList.Store(app.InstanceName(), app)
-		if app == nil || app.Deploy == nil {
+		if app.Deploy == nil {
 			continue
 		}
 		for _, rep := range app.Deploy.Replicas {
@@ -281,6 +286,21 @@ func statusRefresh() error {
 		}
 	}
 	hoststatus.Desired.Replace(desired, time.Now().Unix())
+
+	// Prune stale ActiveAppList entries when the leader returned a non-empty
+	// desired snapshot (keeping the empty-response panic-brake intact), so
+	// removed/migrated instances do not oscillate against orphan cleanup or
+	// retain XFS quotas indefinitely.
+	if len(desired) > 0 {
+		hoststatus.ActiveAppList.Range(func(key, _ any) bool {
+			if name, ok := key.(string); ok {
+				if _, keep := seenApps[name]; !keep {
+					hoststatus.ActiveAppList.Delete(name)
+				}
+			}
+			return true
+		})
+	}
 
 	cfgFlush := false
 

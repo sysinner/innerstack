@@ -400,16 +400,18 @@ func containerStatusRefresh() error {
 		hoststatus.ImageList.Store(img.Name, img)
 	}
 
-	// Refresh container cache
+	// Refresh container cache and prune containers removed externally.
 	containers, err := ctrDriver.ContainerList(ctx)
 	if err != nil {
 		slog.Warn("container list fetch failed", "error", err)
 		return err
 	}
+	seenContainers := make(map[string]struct{}, len(containers))
 	for _, ctr := range containers {
 		if !hostapi.ContainerNameValid.MatchString(ctr.Name) {
 			continue
 		}
+		seenContainers[ctr.Name] = struct{}{}
 		if prev, ok := hoststatus.ContainerList.Load(ctr.Name); !ok {
 			hoststatus.ContainerList.Store(ctr.Name, ctr)
 		} else if pctr, ok := prev.(*hostapi.ContainerInfo); ok {
@@ -422,6 +424,14 @@ func containerStatusRefresh() error {
 			hoststatus.ContainerList.Store(ctr.Name, &updated)
 		}
 	}
+	hoststatus.ContainerList.Range(func(key, _ any) bool {
+		if name, ok := key.(string); ok {
+			if _, exists := seenContainers[name]; !exists {
+				hoststatus.ContainerList.Delete(name)
+			}
+		}
+		return true
+	})
 	hoststatus.ContainerReady.Store(true)
 
 	return nil
@@ -438,6 +448,10 @@ func containerControlRefresh() error {
 		ctrDriver == nil {
 		return nil
 	}
+
+	now := time.Now().Unix()
+	desiredFresh := hoststatus.Desired.IsFresh(now, inapi.OrphanSyncStaleLimit) &&
+		!hoststatus.Desired.Empty()
 
 	hoststatus.ActiveAppList.Range(func(key, value any) bool {
 		app, ok := value.(*inapi.AppInstance)
@@ -474,6 +488,12 @@ func containerControlRefresh() error {
 				App:            app,
 				Replica:        rep,
 				ZoneBaseDomain: zoneNetworkMap.VpcNetworkDomain,
+			}
+
+			// Do not drive containers absent from a fresh non-empty Desired
+			// snapshot; orphan cleanup owns them.
+			if desiredFresh && !hoststatus.Desired.Contains(repInstance.ContainerName()) {
+				continue
 			}
 
 			// Mark host-receive on first sight of an assigned replica.
@@ -666,21 +686,27 @@ func containerSpecReset(rep *inapi.AppReplicaInstance) bool {
 
 	tn := time.Now().Unix()
 
-	// Fetch detailed container info if resource limits are missing from cache
+	// Fetch detailed container info if resource limits are missing from cache.
+	// On transient inspect failure, do NOT fall through and compare against
+	// zeroed fields (which would destroy a healthy running container).
 	if info.LastInspectTime+1800 < tn {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultContainerTimeout)
-		if ifo, err := ctrDriver.ContainerInspect(ctx, rep.ContainerName()); err == nil {
-			updated := *info
-			updated.CpuLimit = ifo.CpuLimit
-			updated.MemoryLimit = ifo.MemoryLimit
-			updated.Ports = ifo.Ports
-			updated.IP = ifo.IP
-			updated.Binds = ifo.Binds
-			updated.LastInspectTime = tn
-			hoststatus.ContainerList.Store(rep.ContainerName(), &updated)
-			info = &updated
-		}
+		ifo, err := ctrDriver.ContainerInspect(ctx, rep.ContainerName())
 		cancel()
+		if err != nil || ifo == nil {
+			slog.Warn("container spec reset skipped: inspect failed",
+				"container", rep.ContainerName(), "error", err)
+			return false
+		}
+		updated := *info
+		updated.CpuLimit = ifo.CpuLimit
+		updated.MemoryLimit = ifo.MemoryLimit
+		updated.Ports = ifo.Ports
+		updated.IP = ifo.IP
+		updated.Binds = ifo.Binds
+		updated.LastInspectTime = tn
+		hoststatus.ContainerList.Store(rep.ContainerName(), &updated)
+		info = &updated
 	}
 
 	// Helper: calculate relative difference (returns 0 if target is 0)
@@ -736,7 +762,12 @@ func containerSpecReset(rep *inapi.AppReplicaInstance) bool {
 		}
 	}
 
-	if rep.Replica.VpcIpv4 != "" && rep.Replica.VpcIpv4 != info.IP {
+	// Check VPC IP only for running containers whose desired action is start;
+	// Docker clears IP on stopped containers.
+	if rep.App.Deploy.Action == inapi.OpActionStart &&
+		info.State == inapi.OpStateRunning &&
+		rep.Replica.VpcIpv4 != "" &&
+		rep.Replica.VpcIpv4 != info.IP {
 		slog.Info("container spec reset: vpc_ipv4",
 			"vpc_ipv4", rep.Replica.VpcIpv4,
 			"container_ip", info.IP)
