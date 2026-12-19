@@ -75,7 +75,11 @@ func Run() {
 	// runtime metrics (CPU/memory/net/blkio) stay independent of the 3s/5s
 	// status and container reconcile loops. The results land in
 	// hoststatus.ReplicaStatsSet and are reported upward by statusRefresh.
+	var statsWg sync.WaitGroup
+	statsWg.Add(1)
+	defer statsWg.Wait()
 	go func() {
+		defer statsWg.Done()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {

@@ -20,20 +20,19 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
-
-const maxSignals = 128
 
 var (
 	mu sync.Mutex
 
-	regQueue = make(chan int, maxSignals)
+	wg sync.WaitGroup
 
-	sigQueue = make(chan int, 1)
+	done atomic.Bool
 
-	done      = false
-	doneQueue = make(chan int, maxSignals)
+	doneOnce sync.Once
+	doneCh   = make(chan struct{})
 
 	shutdowns = []func(){}
 )
@@ -43,7 +42,7 @@ func Go(start, shutdown func()) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if (start == nil && shutdown == nil) || done {
+	if (start == nil && shutdown == nil) || done.Load() {
 		return
 	}
 
@@ -55,61 +54,45 @@ func Go(start, shutdown func()) {
 		return
 	}
 
-	if len(regQueue) >= maxSignals {
-		panic(fmt.Sprintf("too many signals (limits %d)", maxSignals))
-	}
-	regQueue <- 1
-
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		start()
-		<-regQueue
-		if done {
-			<-sigQueue
-		}
 	}()
 }
 
-func Done() <-chan int {
-	return doneQueue
+func Done() <-chan struct{} {
+	return doneCh
 }
 
 func Quit() bool {
-	return done
+	return done.Load()
 }
 
 func Wait() {
 	quit := make(chan os.Signal, 2)
 
-	//
 	signal.Notify(quit,
 		syscall.SIGHUP,
 		syscall.SIGINT,
 		syscall.SIGTERM,
-		syscall.SIGQUIT,
-		syscall.SIGKILL)
+		syscall.SIGQUIT)
 	sg := <-quit
 	slog.Warn(fmt.Sprintf("Signal %s ...", sg.String()))
 
 	mu.Lock()
-	defer mu.Unlock()
+	done.Store(true)
+	doneOnce.Do(func() {
+		close(doneCh)
+	})
+	fns := append([]func(){}, shutdowns...)
+	mu.Unlock()
 
-	done = true
-
-	for _, shutdown := range shutdowns {
+	for _, shutdown := range fns {
 		shutdown()
 	}
 
-	if n := len(regQueue); n > 0 {
-		for i := 0; i < n; i++ {
-			doneQueue <- 1
-		}
-
-		for i := 0; i < n; i++ {
-			sigQueue <- 1
-		}
-
-		sigQueue <- 1
-	}
+	wg.Wait()
 
 	slog.Warn(fmt.Sprintf("Signal %s ... Done", sg.String()))
 }

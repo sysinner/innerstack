@@ -63,6 +63,10 @@ func main() {
 	if err := audit.Setup(data.Zonelet, config.Config.Audit); err != nil {
 		log.Fatalf("audit setup error %s", err.Error())
 	}
+	// Deferred LIFO order after signals.Wait() drains all loops:
+	// 1. audit.Close() flushes remaining records while DB is still open
+	// 2. data.Close() closes kvgo databases cleanly last
+	defer audit.Close()
 
 	if err := server.Setup(); err != nil {
 		log.Fatalf("server setup error %s", err.Error())
@@ -98,11 +102,10 @@ func main() {
 		signals.Go(metrics.RuntimeRefreshLoop, nil)
 	}
 
-	// Teardown order: gRPC stop (no new events) -> audit flush -> db close
-	// (deferred data.Close).
+	// Stop gRPC/HTTP server on shutdown signal; audit.Close and data.Close run
+	// via defer only after signals.Wait() confirms all workers have exited.
 	signals.Go(server.Run, func() {
 		server.Close()
-		audit.Close()
 	})
 
 	if err := hostlet.TryRun(); err != nil {
