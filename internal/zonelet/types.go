@@ -68,6 +68,13 @@ func (it *appInstanceSet) Refresh() error {
 	if !rs.OK() && !rs.NotFound() {
 		return rs.Error()
 	}
+
+	// Rebuild idx/arr from the full KV snapshot so expired soft-deleted or
+	// removed instances are evicted instead of leaking forever in memory.
+	newIdx := make(map[string]int, len(rs.Items))
+	newArr := make([]*appInstanceEntry, 0, len(rs.Items))
+	var maxVer uint64
+
 	for _, item := range rs.Items {
 		var instance inapi.AppInstance
 		if err := item.JsonDecode(&instance); err != nil {
@@ -81,9 +88,22 @@ func (it *appInstanceSet) Refresh() error {
 			continue
 		}
 
-		it.store(&instance, item.Meta)
+		name := instance.InstanceName()
+		entry := &appInstanceEntry{
+			Meta:  item.Meta,
+			Value: &instance,
+		}
+		if pos, ok := it.idx[name]; ok && it.arr[pos].Meta.Version > item.Meta.Version {
+			entry = it.arr[pos]
+		}
+		newIdx[name] = len(newArr)
+		newArr = append(newArr, entry)
+		maxVer = max(maxVer, entry.Meta.Version)
 	}
 
+	it.idx = newIdx
+	it.arr = newArr
+	it.version = max(it.version, maxVer)
 	it.ready = true
 
 	return nil
