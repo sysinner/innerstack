@@ -77,10 +77,11 @@ type Manager struct {
 
 	// writer state, guarded by mu: the writer goroutine updates, the daily
 	// anchor task and ChainHead readers only read.
-	mu         sync.Mutex
-	lastTs     int64
-	prevHash   string
-	anchorDate string // yyyymmdd of the last written anchor
+	mu             sync.Mutex
+	lastTs         int64
+	prevHash       string
+	prevHashByZone map[string]string
+	anchorDate     string // yyyymmdd of the last written anchor
 
 	// authFailures dedups authentication-failure records.
 	authFailures authFailureCache
@@ -100,10 +101,11 @@ func Setup(db kvapi.Client, cfg config.AuditConfig) error {
 	cfg.Setup()
 
 	m := &Manager{
-		db:          db,
-		retentionMs: cfg.RetentionMs(),
-		queue:       make(chan *inapi.AuditRecord, queueCap),
-		done:        make(chan struct{}),
+		db:             db,
+		retentionMs:    cfg.RetentionMs(),
+		queue:          make(chan *inapi.AuditRecord, queueCap),
+		done:           make(chan struct{}),
+		prevHashByZone: map[string]string{},
 		authFailures: authFailureCache{
 			items: map[string]*authFailureEntry{},
 		},
@@ -156,9 +158,15 @@ func (m *Manager) recoverChainHead() error {
 		}
 
 		m.mu.Lock()
+		if m.prevHashByZone == nil {
+			m.prevHashByZone = map[string]string{}
+		}
+		m.prevHashByZone[zone] = rec.Hash
 		if rec.Id > auditIdOfTs(m.lastTs) {
-			m.prevHash = rec.Hash
 			m.lastTs = rec.Ts
+			if zone == config.Config.Zonelet.ZoneName {
+				m.prevHash = rec.Hash
+			}
 		}
 		m.mu.Unlock()
 	}
@@ -208,21 +216,26 @@ func (m *Manager) write(rec *inapi.AuditRecord) {
 		// Absorb NTP step-back / same-ms bursts via the logical clock.
 		now = m.lastTs + 1
 	}
+	prevLastTs := m.lastTs
 	m.lastTs = now
 
+	dropped := m.droppedPending.Swap(0)
 	rec.Ts = now
 	rec.Id = AuditIdOfTs(now) + randHex(idRandWidth)
-	rec.DroppedBefore = int32(m.droppedPending.Swap(0))
-	rec.PrevHash = m.prevHash
+	rec.DroppedBefore = int32(dropped)
+	if m.prevHashByZone != nil {
+		rec.PrevHash = m.prevHashByZone[rec.Zone]
+	}
 
 	var err error
 	rec.Hash, err = recordHash(rec)
 	if err != nil {
+		m.lastTs = prevLastTs
+		m.droppedPending.Add(dropped + 1)
 		m.mu.Unlock()
 		slog.Error("audit record hash failed, record dropped", "err", err.Error())
 		return
 	}
-	m.prevHash = rec.Hash
 	m.mu.Unlock()
 
 	w := m.db.NewWriter(inapi.NsZoneletAuditLog(rec.Zone, rec.Id), rec)
@@ -230,12 +243,22 @@ func (m *Manager) write(rec *inapi.AuditRecord) {
 		w.SetTTL(m.retentionMs)
 	}
 	if rs := w.Exec(); !rs.OK() {
+		// Do not advance chain head on DB write failure; preserve drop count.
+		m.droppedPending.Add(dropped + 1)
 		slog.Error("audit record write failed",
 			"id", rec.Id,
 			"err", rs.ErrorMessage(),
 		)
 		return
 	}
+
+	m.mu.Lock()
+	if m.prevHashByZone == nil {
+		m.prevHashByZone = map[string]string{}
+	}
+	m.prevHashByZone[rec.Zone] = rec.Hash
+	m.prevHash = rec.Hash
+	m.mu.Unlock()
 
 	m.writtenTotal.Add(1)
 }
