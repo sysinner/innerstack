@@ -88,8 +88,19 @@ namespace inagent {
                 auto slash_pos = p.find('/');
                 if (slash_pos != std::string::npos) {
                     range_str = p.substr(0, slash_pos);
-                    step = std::atoi(p.substr(slash_pos + 1).c_str());
-                    if (step <= 0) return false;
+                    std::string step_str = util::trim(p.substr(slash_pos + 1));
+                    if (step_str.empty()) return false;
+                    int64_t parsed_step = 0;
+                    for (char ch : step_str) {
+                        if (!isdigit(static_cast<unsigned char>(ch)))
+                            return false;
+                        parsed_step = parsed_step * 10 + (ch - '0');
+                        if (parsed_step > max_val - min_val + 1) {
+                            parsed_step = max_val - min_val + 1;
+                        }
+                    }
+                    if (parsed_step <= 0) return false;
+                    step = static_cast<int>(parsed_step);
                 }
 
                 std::string r = util::trim(range_str);
@@ -115,8 +126,10 @@ namespace inagent {
                     return false;
                 }
 
-                for (int i = start; i <= end; i += step) {
+                for (int i = start; i <= end;) {
                     arr[i - min_val] = 1;
+                    if (step > end - i) break;
+                    i += step;
                 }
             }
             return true;
@@ -143,8 +156,13 @@ namespace inagent {
                        isdigit(static_cast<unsigned char>(dur[j])))
                     ++j;
                 if (j == i) return 0; // no digits
+                static constexpr int64_t kMaxEverySeconds =
+                    365LL * 24 * 3600;
                 int64_t num = 0;
-                for (size_t k = i; k < j; ++k) num = num * 10 + (dur[k] - '0');
+                for (size_t k = i; k < j; ++k) {
+                    if (num > kMaxEverySeconds) return 0;
+                    num = num * 10 + (dur[k] - '0');
+                }
                 // unit
                 if (j >= dur.size()) return 0;
                 char unit = dur[j];
@@ -162,7 +180,10 @@ namespace inagent {
                     default:
                         return 0;
                 }
-                total += num * mul;
+                if (num > kMaxEverySeconds / mul) return 0;
+                int64_t part = num * mul;
+                if (total > kMaxEverySeconds - part) return 0;
+                total += part;
                 parsed_any = true;
                 i = j + 1;
             }
@@ -286,17 +307,34 @@ namespace inagent {
                 tm_buf.tm_sec = 0;
                 tm_buf.tm_min++;
             }
-            mktime(&tm_buf);
+            if (mktime(&tm_buf) == static_cast<time_t>(-1)) {
+                return 0;
+            }
 
-            // search up to 5 years ahead
-            for (int iter = 0; iter < 5 * 366 * 24 * 3600; iter++) {
+            const int max_year = tm_buf.tm_year + 5;
+
+            // search up to 5 years ahead (bounded by year & step count so
+            // impossible dates like Feb 31 terminate immediately instead of
+            // executing 158M mktime() calls or overflowing tm fields).
+            for (int iter = 0; iter < 50000; iter++) {
+                if (tm_buf.tm_year > max_year) {
+                    return 0;
+                }
+                if (tm_buf.tm_mon < 0 || tm_buf.tm_mon >= 12 ||
+                    tm_buf.tm_mday < 1 || tm_buf.tm_mday > 31 ||
+                    tm_buf.tm_wday < 0 || tm_buf.tm_wday >= 7 ||
+                    tm_buf.tm_hour < 0 || tm_buf.tm_hour >= 24 ||
+                    tm_buf.tm_min < 0 || tm_buf.tm_min >= 60 ||
+                    tm_buf.tm_sec < 0 || tm_buf.tm_sec >= 60) {
+                    return 0;
+                }
                 if (!schedule.month[tm_buf.tm_mon]) {
                     tm_buf.tm_mday = 1;
                     tm_buf.tm_hour = 0;
                     tm_buf.tm_min = 0;
                     tm_buf.tm_sec = 0;
                     tm_buf.tm_mon++;
-                    mktime(&tm_buf);
+                    if (mktime(&tm_buf) == static_cast<time_t>(-1)) return 0;
                     continue;
                 }
 
@@ -325,7 +363,7 @@ namespace inagent {
                     tm_buf.tm_hour = 0;
                     tm_buf.tm_min = 0;
                     tm_buf.tm_sec = 0;
-                    mktime(&tm_buf);
+                    if (mktime(&tm_buf) == static_cast<time_t>(-1)) return 0;
                     continue;
                 }
 
@@ -333,24 +371,26 @@ namespace inagent {
                     tm_buf.tm_hour++;
                     tm_buf.tm_min = 0;
                     tm_buf.tm_sec = 0;
-                    mktime(&tm_buf);
+                    if (mktime(&tm_buf) == static_cast<time_t>(-1)) return 0;
                     continue;
                 }
 
                 if (!schedule.minute[tm_buf.tm_min]) {
                     tm_buf.tm_min++;
                     tm_buf.tm_sec = 0;
-                    mktime(&tm_buf);
+                    if (mktime(&tm_buf) == static_cast<time_t>(-1)) return 0;
                     continue;
                 }
 
                 if (!schedule.second[tm_buf.tm_sec]) {
                     tm_buf.tm_sec++;
-                    mktime(&tm_buf);
+                    if (mktime(&tm_buf) == static_cast<time_t>(-1)) return 0;
                     continue;
                 }
 
-                return static_cast<int64_t>(mktime(&tm_buf));
+                time_t res = mktime(&tm_buf);
+                if (res == static_cast<time_t>(-1)) return 0;
+                return static_cast<int64_t>(res);
             }
 
             return -1; // no match found

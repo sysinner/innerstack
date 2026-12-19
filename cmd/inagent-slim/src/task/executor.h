@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "model/types.h"
@@ -15,14 +16,35 @@
 namespace inagent {
     namespace task {
 
+        static constexpr size_t kMaxPipeOutputBytes = 64 * 1024;
+
         // PipeReader drains a child's stdout/stderr pipe on a background thread
         // so the child can never block on a full pipe (which would deadlock the
-        // parent when the parent only reads after waitpid()). The buffer is
-        // filled by the reader thread and consumed by the scheduler thread
-        // after the child exits.
+        // parent when the parent only reads after waitpid()). Access to buf is
+        // synchronized by mu so a timed-out consumer never races with an active
+        // detached reader thread.
         struct PipeReader {
+            std::mutex mu;
             std::string buf;
             std::atomic<bool> done{false};
+
+            void append(const char* data, size_t n) {
+                std::lock_guard<std::mutex> lock(mu);
+                if (n >= kMaxPipeOutputBytes) {
+                    buf.assign(data + (n - kMaxPipeOutputBytes),
+                               kMaxPipeOutputBytes);
+                    return;
+                }
+                if (buf.size() + n > kMaxPipeOutputBytes) {
+                    buf.erase(0, buf.size() + n - kMaxPipeOutputBytes);
+                }
+                buf.append(data, n);
+            }
+
+            std::string snapshot() {
+                std::lock_guard<std::mutex> lock(mu);
+                return buf;
+            }
         };
 
         struct ExecutorStatus {

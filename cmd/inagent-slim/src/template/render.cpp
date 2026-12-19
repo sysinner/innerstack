@@ -3,36 +3,49 @@
 
 #include "template/render.h"
 
-#include <regex>
-
 #include "util/fs.h"
 #include "util/string_util.h"
 
 namespace inagent {
     namespace template_ {
 
+        // Linear-time ${key} scanner (avoids libstdc++ std::regex recursive
+        // backtracking stack overflows and regex_error exceptions).
         std::string render_with_expand(
             const std::string& text,
             const std::map<std::string, std::string>& vars) {
-            static const std::regex re("\\$\\{([^}]+)\\}");
             std::string result;
             result.reserve(text.size());
 
-            std::smatch match;
-            std::string::const_iterator search_start = text.cbegin();
-
-            while (std::regex_search(search_start, text.cend(), match, re)) {
-                result.append(search_start, match[0].first);
-                std::string key = match[1].str();
+            size_t pos = 0;
+            const size_t n = text.size();
+            while (pos < n) {
+                size_t start = text.find("${", pos);
+                if (start == std::string::npos) {
+                    result.append(text, pos, n - pos);
+                    break;
+                }
+                result.append(text, pos, start - pos);
+                size_t close = text.find('}', start + 2);
+                if (close == std::string::npos) {
+                    result.append(text, start, n - start);
+                    break;
+                }
+                if (close == start + 2) {
+                    // Empty ${} does not match ${[^}]+}
+                    result.append("${}");
+                    pos = close + 1;
+                    continue;
+                }
+                std::string key = text.substr(start + 2, close - (start + 2));
                 auto it = vars.find(key);
                 if (it != vars.end()) {
                     result.append(it->second);
                 } else {
-                    result.append(match[0].str());
+                    result.append(text, start, close - start + 1);
                 }
-                search_start = match[0].second;
+                pos = close + 1;
             }
-            result.append(search_start, text.cend());
             return result;
         }
 

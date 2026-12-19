@@ -57,7 +57,8 @@ namespace inagent {
             if (!key.empty()) {
                 j[key] = value;
             }
-            std::string line = j.dump();
+            std::string line =
+                j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
             std::lock_guard<std::mutex> lock(g_log_mutex);
             if (g_log_fp) {

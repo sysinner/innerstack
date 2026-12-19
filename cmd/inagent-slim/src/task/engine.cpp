@@ -3,6 +3,7 @@
 
 #include "task/engine.h"
 
+#include <fcntl.h>
 #include <grp.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,6 +34,13 @@ namespace inagent {
         static model::AppReplicaInstance g_app;
         static std::map<std::string, ExecutorStatus> g_exec_statuses;
 
+        static void set_cloexec(int fd) {
+            int flags = fcntl(fd, F_GETFD);
+            if (flags != -1) {
+                fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+            }
+        }
+
         // Write all bytes, retrying on EINTR. Returns false on a hard error
         // such as EPIPE (the child closed stdin before reading everything).
         static bool write_all(int fd, const std::string& data) {
@@ -56,9 +64,15 @@ namespace inagent {
                                  int fd) {
             std::thread([pr, fd]() {
                 char tmp[8192];
-                ssize_t n;
-                while ((n = read(fd, tmp, sizeof(tmp))) > 0) {
-                    pr->buf.append(tmp, static_cast<size_t>(n));
+                for (;;) {
+                    ssize_t n = read(fd, tmp, sizeof(tmp));
+                    if (n > 0) {
+                        pr->append(tmp, static_cast<size_t>(n));
+                    } else if (n < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        break;
+                    }
                 }
                 close(fd);
                 pr->done.store(true);
@@ -66,7 +80,7 @@ namespace inagent {
         }
 
         // Wait (bounded) for the reader thread to finish draining, then return
-        // the captured output.
+        // a synchronized snapshot of the captured output.
         static std::string finish_reader(ExecutorStatus& es) {
             if (es.reader) {
                 int64_t deadline = util::now_unix_ms() + 3000;
@@ -74,7 +88,7 @@ namespace inagent {
                        util::now_unix_ms() < deadline) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
-                std::string out = util::trim(es.reader->buf);
+                std::string out = util::trim(es.reader->snapshot());
                 es.reader.reset();
                 return out;
             }
@@ -180,6 +194,10 @@ namespace inagent {
                 close(stdin_pipe[1]);
                 return -1;
             }
+            set_cloexec(stdin_pipe[0]);
+            set_cloexec(stdin_pipe[1]);
+            set_cloexec(stdout_pipe[0]);
+            set_cloexec(stdout_pipe[1]);
 
             // build preamble
             std::string preamble = "set -e\n";
@@ -206,7 +224,9 @@ namespace inagent {
             }
 
             if (pid == 0) {
-                // child
+                // child: isolate in its own process group so timeouts and
+                // shutdown can kill grandchildren via kill(-pid, SIGKILL).
+                setpgid(0, 0);
                 close(stdin_pipe[1]);
                 close(stdout_pipe[0]);
                 dup2(stdin_pipe[0], STDIN_FILENO);
@@ -216,15 +236,18 @@ namespace inagent {
                 _exit(127);
             }
 
-            // parent: write script to child's stdin, then close. SIGPIPE is
-            // ignored (see signal::install) so a child that exits early yields
-            // EPIPE here rather than killing inagent.
+            // parent: feed script asynchronously so large (>64 KiB) scripts can
+            // never deadlock the main thread against stdout_pipe or block
+            // SIGTERM handling. SIGPIPE is ignored (see signal::install).
             close(stdin_pipe[0]);
             close(stdout_pipe[1]);
             stdout_pipe_read = stdout_pipe[0];
 
-            write_all(stdin_pipe[1], full_script);
-            close(stdin_pipe[1]);
+            int stdin_wfd = stdin_pipe[1];
+            std::thread([stdin_wfd, payload = std::move(full_script)]() {
+                write_all(stdin_wfd, payload);
+                close(stdin_wfd);
+            }).detach();
 
             return pid;
         }
@@ -270,7 +293,7 @@ namespace inagent {
                 while (!reader->done.load() && util::now_unix_ms() < rd) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
-                std::string output = util::trim(reader->buf);
+                std::string output = util::trim(reader->snapshot());
                 if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
                     log::info(util::fmt_sprintf("task [%s] success",
                                                 task.name.c_str()));
@@ -282,10 +305,9 @@ namespace inagent {
                 return 0;
             }
 
-            // timeout: kill, then reap with a bounded wait (the child may be in
-            // an uninterruptible state where SIGKILL does not take effect
-            // immediately).
-            kill(pid, SIGKILL);
+            // timeout: kill process group, then reap with a bounded wait
+            ::kill(-pid, SIGKILL);
+            ::kill(pid, SIGKILL);
             int64_t reap_deadline = util::now_unix_ms() + 3000;
             while (util::now_unix_ms() < reap_deadline) {
                 if (waitpid(pid, &status, WNOHANG) > 0) break;
@@ -506,15 +528,13 @@ namespace inagent {
         }
 
         int kill_all() {
-            if (g_app.app.spec.tasks.empty()) return 0;
-
-            auto params = template_::var_params(g_app);
-
-            // kill running processes
-            for (const auto& task : g_app.app.spec.tasks) {
-                auto it = g_exec_statuses.find(task.name);
-                if (it != g_exec_statuses.end() && it->second.child_pid > 0) {
-                    pid_t pid = it->second.child_pid;
+            // kill all tracked running process groups, including tasks removed
+            // in a later spec revision
+            for (auto& kv : g_exec_statuses) {
+                auto& es = kv.second;
+                if (es.child_pid > 0) {
+                    pid_t pid = es.child_pid;
+                    ::kill(-pid, SIGKILL);
                     ::kill(pid, SIGKILL);
                     // bounded reap; do not hang PID 1 on a D-state child.
                     int status;
@@ -524,14 +544,18 @@ namespace inagent {
                         std::this_thread::sleep_for(
                             std::chrono::milliseconds(10));
                     }
-                    it->second.child_pid = 0;
-                    it->second.stdout_fd = -1;
+                    es.child_pid = 0;
+                    es.stdout_fd = -1;
                     // let the reader thread finish draining and release its fd
-                    it->second.reader.reset();
-                    log::info(
-                        util::fmt_sprintf("task [%s] kill", task.name.c_str()));
+                    es.reader.reset();
+                    log::info(util::fmt_sprintf("task [%s] kill",
+                                                kv.first.c_str()));
                 }
             }
+
+            if (g_app.app.spec.tasks.empty()) return 0;
+
+            auto params = template_::var_params(g_app);
 
             // run shutdown tasks synchronously
             for (const auto& task : g_app.app.spec.tasks) {

@@ -293,7 +293,8 @@ namespace inagent {
             body["updated"] = now;
             body["stages"] = std::move(j_stages);
 
-            std::string body_str = body.dump();
+            std::string body_str = body.dump(
+                -1, ' ', false, nlohmann::json::error_handler_t::replace);
             size_t stage_count = g_stages.size();
 
             int code = http_post(endpoint.url, endpoint.secret_key, body_str);

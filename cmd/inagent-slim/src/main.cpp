@@ -54,7 +54,9 @@ static int cmd_config_export(const std::string& prefix) {
 
     auto params = helper.params();
     nlohmann::json j = params;
-    printf("\n%s\n\n", j.dump(2).c_str());
+    printf(
+        "\n%s\n\n",
+        j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
     return 0;
 }
 
