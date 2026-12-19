@@ -217,10 +217,14 @@ func specRefresh() (*inapi.AppReplicaInstance, time.Duration, bool) {
 		return nil, dur, false
 	}
 
+	now := time.Now()
 	for _, t := range app.App.Spec.Tasks {
 		if t.Cron != "" {
 			if sched, err := task.CronParse(t.Cron); err == nil {
-				dur = max(1e9, time.Since(sched.Next(time.Now())).Abs()/2)
+				next := sched.Next(now)
+				if !next.IsZero() && next.After(now) {
+					dur = min(dur, max(time.Second, next.Sub(now)/2))
+				}
 			}
 		}
 	}

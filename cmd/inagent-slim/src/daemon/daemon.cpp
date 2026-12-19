@@ -146,20 +146,22 @@ namespace inagent {
                 status::set_boot();
                 status::set_spec_load(status::kStateSuccess, "");
 
-                // calculate timer duration based on cron schedules
+                // calculate timer duration based on cron schedules (never exceed 10s)
                 timer_duration_ms = 10000;
+                int64_t now_s = util::now_unix();
                 for (const auto& t : app.app.spec.tasks) {
                     if (!t.cron.empty()) {
                         task::CronSchedule sched;
                         if (task::CronParser::parse(t.cron, sched)) {
-                            int64_t next = task::CronParser::next_fire(
-                                sched, util::now_unix());
-                            if (next > 0) {
-                                int64_t diff = next - util::now_unix();
-                                if (diff > 0) {
-                                    int64_t half = diff / 2;
-                                    timer_duration_ms =
-                                        std::max<int64_t>(1000, half * 1000);
+                            int64_t next =
+                                task::CronParser::next_fire(sched, now_s);
+                            if (next > now_s) {
+                                int64_t diff = next - now_s;
+                                if (diff < 20) {
+                                    int64_t candidate = std::max<int64_t>(
+                                        1000, (diff / 2) * 1000);
+                                    timer_duration_ms = std::min<int64_t>(
+                                        timer_duration_ms, candidate);
                                 }
                             }
                         }
