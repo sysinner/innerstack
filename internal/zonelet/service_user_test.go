@@ -16,6 +16,7 @@ package zonelet
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 
@@ -480,5 +481,52 @@ func TestUserGetNotFoundCode(t *testing.T) {
 	_, err := srv.UserGet(ctx, &inapi.UserGetRequest{Name: "nobody"})
 	if status.Code(err) != codes.NotFound {
 		t.Fatalf("missing user error code = %v, want NotFound", status.Code(err))
+	}
+}
+
+func TestAccessKeySetPreventsPrivilegeEscalation(t *testing.T) {
+
+	adminCtx := setupAuditTest(t)
+	srv := &zoneServer{}
+
+	if _, err := srv.UserSet(adminCtx, &inapi.UserSetRequest{Name: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Caller holds only zone:rw, NOT "*" or app:rw.
+	zoneAK := inauth.NewUserAccessKey()
+	zoneAK.Scopes = []string{inapi.AuthScope_Zone_Write}
+	av, err := inauth.NewAppValidator(inauth.NewAppCredential(zoneAK).AuthToken())
+	if err != nil {
+		t.Fatal(err)
+	}
+	km := inauth.NewAccessKeyManager()
+	km.Set(zoneAK)
+	if err := av.Verify(km); err != nil {
+		t.Fatal(err)
+	}
+	zoneCtx := inauth.NewAppContext(context.Background(), av)
+
+	cases := []struct {
+		name    string
+		scopes  []string
+		wantErr codes.Code
+	}{
+		{"wildcard denied", []string{inapi.AuthScope_Wildcard}, codes.PermissionDenied},
+		{"app write denied", []string{inapi.AuthScope_App_Write}, codes.PermissionDenied},
+		{"zone read allowed", []string{inapi.AuthScope_Zone_Read}, codes.OK},
+		{"zone write allowed", []string{inapi.AuthScope_Zone_Write}, codes.OK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := srv.AccessKeySet(zoneCtx, &inapi.AccessKeySetRequest{
+				User:   "ops",
+				Scopes: tc.scopes,
+			})
+			if status.Code(err) != tc.wantErr {
+				t.Fatalf("AccessKeySet(%v) code = %v, want %v (err=%v)", tc.scopes, status.Code(err), tc.wantErr, err)
+			}
+		})
 	}
 }

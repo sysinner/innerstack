@@ -281,6 +281,14 @@ func (s *zoneServer) AccessKeySet(
 	if len(req.Scopes) == 0 {
 		return nil, errors.New("at least one scope is required")
 	}
+	for _, sc := range req.Scopes {
+		if sc == "" {
+			return nil, errors.New("scope must not be empty")
+		}
+		if err := authAllow(ctx, sc); err != nil {
+			return nil, err
+		}
+	}
 
 	// The lock spans the state check and the key install: a disable
 	// cascade holding the lock snapshots this key (and revokes it), while
