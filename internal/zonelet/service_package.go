@@ -151,7 +151,7 @@ func (s *zoneServer) PackagePush(
 	}
 
 	// Check if already complete
-	if pkg.File.State == inapi.PackageFileStateComplete {
+	if pkg.File != nil && pkg.File.State == inapi.PackageFileStateComplete {
 		if !req.Overwrite {
 			return &inapi.PackagePushResponse{
 				Id:   req.Id,
@@ -298,7 +298,7 @@ func (s *zoneServer) PackageList(
 			continue
 		}
 		// Filter by upload status
-		if !req.All && pkg.File.State != inapi.PackageFileStateComplete {
+		if !req.All && (pkg.File == nil || pkg.File.State != inapi.PackageFileStateComplete) {
 			continue
 		}
 

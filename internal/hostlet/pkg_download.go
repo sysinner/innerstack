@@ -153,6 +153,9 @@ func PackageDownload(pkgRef *inapi.AppSpecPackage) (string, error) {
 	}
 
 	// Download all chunks and merge into ipk file
+	if pkg.File == nil || pkg.File.Size <= 0 || pkg.File.ChunkSize <= 0 {
+		return "", fmt.Errorf("[PackageDownload] invalid package file metadata for %s", pkgId)
+	}
 	totalChunks := calcTotalChunks(pkg.File.Size, pkg.File.ChunkSize)
 
 	slog.Info("downloading package",
@@ -305,9 +308,12 @@ func resolvePackage(ctx context.Context, list packageLister,
 		name, version, os, arch, strings.Join(tried, ", "))
 }
 
-// calcTotalChunks calculates total chunks from file size and chunk size
+// calcTotalChunks calculates total chunks from file size and chunk size safely.
 func calcTotalChunks(totalSize, chunkSize int64) int64 {
-	return (totalSize + chunkSize - 1) / chunkSize
+	if totalSize <= 0 || chunkSize <= 0 {
+		return 0
+	}
+	return (totalSize-1)/chunkSize + 1
 }
 
 // EnsurePackages downloads and prepares all packages for an app.

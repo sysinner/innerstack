@@ -45,7 +45,7 @@ func (*genericScheduler) ScheduleHost(
 ) {
 
 	//
-	if rep == nil || len(hostls.Hosts) < 1 {
+	if rep == nil || hostls == nil || len(hostls.Hosts) < 1 {
 		return nil, errBadArgument
 	}
 

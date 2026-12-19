@@ -301,6 +301,9 @@ func ParsePrivateIP(ipAddr string) (net.IP, error) {
 	}
 
 	ip = ip.To4()
+	if ip == nil {
+		return nil, errors.New("invalid ipv4 address")
+	}
 
 	ipa := int(ip[0])
 	ipb := int(ip[1])

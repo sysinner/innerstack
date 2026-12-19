@@ -139,9 +139,16 @@ func (it *zoneInternalServer) GatewayIngressDeployList(
 			switch route.Type {
 			case inapi.GatewayIngressType_Instance:
 
+				if len(route.Targets) == 0 || route.Targets[0] == nil {
+					continue
+				}
 				ar := strings.Split(route.Targets[0].Backend, ":")
+				if len(ar) != 2 {
+					continue
+				}
 				app, ok := apps[ar[0]]
-				if !ok || len(app.Deploy.Replicas) == 0 ||
+				if !ok || app == nil || app.Deploy == nil ||
+					len(app.Deploy.Replicas) == 0 ||
 					app.Deploy.Action != inapi.OpActionStart {
 					continue
 				}

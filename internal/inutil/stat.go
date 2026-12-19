@@ -50,9 +50,10 @@ func NewGroupSlidingCounter(maxSeconds int64) *GroupSlidingCounter {
 
 // NewSlidingCounter creates a counter with the specified window size.
 func NewSlidingCounter(maxSeconds int64) *SlidingCounter {
+	size := max(int64(60), maxSeconds)
 	return &SlidingCounter{
-		samples: make([]int64, int(maxSeconds)),
-		size:    max(60, maxSeconds),
+		samples: make([]int64, int(size)),
+		size:    size,
 	}
 }
 
@@ -74,17 +75,26 @@ func (c *SlidingCounter) Record(totalValue int64) *SlidingCounter {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Initialize or reset on counter decrease
-	if c.lastSeconds == 0 || totalValue < c.lastValue {
+	// Initialize or reset on counter decrease or backward clock step
+	if c.lastSeconds == 0 || totalValue < c.lastValue || t < c.lastSeconds {
 		c.lastSeconds = t
 		c.lastValue = totalValue
 		for i := 0; i < int(c.size); i++ {
 			c.samples[i] = totalValue
 		}
+		return c
 	}
 
 	if t == c.lastSeconds {
 		c.samples[int(t%c.size)] = totalValue
+	} else if t-c.lastSeconds >= c.size {
+		// Forward clock jump >= window: fill ring once instead of looping
+		for i := 0; i < int(c.size); i++ {
+			c.samples[i] = c.lastValue
+		}
+		c.samples[int(t%c.size)] = totalValue
+		c.lastSeconds = t
+		c.lastValue = totalValue
 	} else {
 		for i := c.lastSeconds + 1; i < t; i++ {
 			c.samples[int(i%c.size)] = c.lastValue
@@ -99,14 +109,19 @@ func (c *SlidingCounter) Record(totalValue int64) *SlidingCounter {
 
 // Delta returns the increment over the past N seconds.
 func (c *SlidingCounter) Delta(seconds int64) int64 {
+	if seconds <= 0 {
+		return 0
+	}
 	t := time.Now().Unix()
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if seconds > c.size {
-		seconds = c.size
+	if seconds >= c.size {
+		seconds = c.size - 1
 	}
 
-	return max(0, c.samples[int(t%c.size)]-c.samples[int((t-seconds)%c.size)])
+	prevIdx := ((t - seconds) % c.size + c.size) % c.size
+	curIdx := (t%c.size + c.size) % c.size
+	return max(0, c.samples[int(curIdx)]-c.samples[int(prevIdx)])
 }
