@@ -150,23 +150,27 @@ func (it *linkManager) VxlanSetup(ip net.IP, vid int, devIP net.IP) error {
 	vxlanLink, err := netlink.LinkByName(name)
 
 	if err == nil {
-		devLink := newLinkInfo(vxlanLink)
+		vxlanInfo := newLinkInfo(vxlanLink)
 
-		if devLink.Type != "vxlan" ||
-			devLink.VxlanId != vid ||
-			devLink.VxlanVtepDevIndex != devLink.Index {
+		if vxlanInfo.Type != "vxlan" ||
+			vxlanInfo.VxlanId != vid ||
+			vxlanInfo.VxlanVtepDevIndex != devLink.Index {
 			if err = netlink.LinkDel(vxlanLink); err != nil {
 				return err
 			}
+			vxlanLink = nil
 		} else {
-			for _, pAddr := range devLink.Addrs {
+			for _, pAddr := range vxlanInfo.Addrs {
 				if addr.IPNet.IP.Equal(pAddr.IPNet.IP) {
 					return nil
 				}
 			}
+			// Matching VXLAN device exists but lacks target IP: delete and recreate
+			if err = netlink.LinkDel(vxlanLink); err != nil {
+				return err
+			}
+			vxlanLink = nil
 		}
-
-		vxlanLink = nil
 	}
 
 	if vxlanLink == nil {
