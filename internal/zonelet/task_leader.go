@@ -16,6 +16,7 @@ package zonelet
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/sysinner/innerstack/v2/internal/auth"
 	"github.com/sysinner/innerstack/v2/internal/config"
@@ -36,14 +37,20 @@ func leaderRefresh() (forceRefresh bool, err error) {
 	)
 
 	if status.IsZoneletLeader() {
+		// Record local lease start BEFORE the write so local lease expiry never
+		// outlives the KV server TTL even under clock skew or slow I/O.
+		leaseStart := time.Now().UnixMilli()
 
 		if rs := data.Zonelet.NewWriter(
 			zmLeaderKey, config.Config.Hostlet.HostId).
 			SetPrevChecksum(config.Config.Hostlet.HostId).
 			SetTTL(status.ZoneletLeaderTTL).Exec(); rs.OK() {
 
-			status.ZoneletLeaderVersion = rs.Item().Meta.Version
-			status.ZoneletLeaderUpdated = rs.Item().Meta.Updated
+			status.SetZoneletLeader(
+				config.Config.Hostlet.HostId,
+				rs.Item().Meta.Version,
+				leaseStart,
+			)
 
 			slog.Debug("zonelet/leader refresh",
 				"host_id", config.Config.Hostlet.HostId,
@@ -51,7 +58,9 @@ func leaderRefresh() (forceRefresh bool, err error) {
 			)
 
 		} else {
-			slog.Warn("zonelet/leader refresh",
+			// Step down immediately on renewal failure to prevent split-brain.
+			status.ClearZoneletLeader()
+			slog.Warn("zonelet/leader refresh failed, stepping down",
 				"err", rs.ErrorMessage())
 		}
 
@@ -59,15 +68,18 @@ func leaderRefresh() (forceRefresh bool, err error) {
 	}
 
 	if rs := data.Zonelet.NewReader(zmLeaderKey).Exec(); rs.NotFound() {
+		leaseStart := time.Now().UnixMilli()
 
 		if rs2 := data.Zonelet.NewWriter(
 			zmLeaderKey, config.Config.Hostlet.HostId).
 			SetPrevChecksum(config.Config.Hostlet.HostId).
 			SetTTL(status.ZoneletLeaderTTL).Exec(); rs2.OK() {
 
-			status.ZoneletLeader = config.Config.Hostlet.HostId
-			status.ZoneletLeaderVersion = rs2.Item().Meta.Version
-			status.ZoneletLeaderUpdated = rs2.Item().Meta.Updated
+			status.SetZoneletLeader(
+				config.Config.Hostlet.HostId,
+				rs2.Item().Meta.Version,
+				leaseStart,
+			)
 			forceRefresh = true
 
 			slog.Info("zonelet/leader new",
@@ -84,21 +96,21 @@ func leaderRefresh() (forceRefresh bool, err error) {
 	} else if rs.OK() && len(rs.Items) > 0 {
 
 		hostId := rs.Item().StringValue()
+		curLeader, curVer, _ := status.GetZoneletLeader()
 		if inapi.ObjectIdValid.MatchString(hostId) &&
-			(hostId != status.ZoneletLeader ||
-				rs.Items[0].Meta.Version > status.ZoneletLeaderVersion) {
+			(hostId != curLeader ||
+				rs.Items[0].Meta.Version > curVer) {
 
-			status.ZoneletLeader = hostId
-			status.ZoneletLeaderVersion = rs.Items[0].Meta.Version
+			status.SetZoneletLeader(hostId, rs.Items[0].Meta.Version, int64(rs.Items[0].Meta.Updated))
 			forceRefresh = true
 
 			slog.Warn("zonelet leader refresh",
 				"host_id", hostId,
-				"version", status.ZoneletLeaderVersion,
+				"version", rs.Items[0].Meta.Version,
 				"expired", rs.Items[0].Meta.Expired)
+		} else {
+			status.SetZoneletLeader(curLeader, curVer, int64(rs.Items[0].Meta.Updated))
 		}
-
-		status.ZoneletLeaderUpdated = int64(rs.Items[0].Meta.Updated)
 
 	} else {
 		slog.Warn("zonelet leader refresh fail",
