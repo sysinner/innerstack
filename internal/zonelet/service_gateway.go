@@ -214,19 +214,22 @@ func (it *zoneServer) GatewayIngressSet(
 		return &inapi.GatewayIngressSetResponse{}, nil
 	}
 
-	// if rs.NotFound() || len(rs.Items) == 0 {
-	if !rs.OK() || len(rs.Items) == 0 {
-
+	if rs.NotFound() {
 		item.Meta = &inapi.Metadata{
 			Id:      inutil.SeqRandHexString(4, 8),
 			Created: time.Now().Unix(),
 		}
 
 		item.Domain = req.Item.Domain
-
-		// return nil, lynkapi.NewNotFoundError("Domain Not Found")
 	} else if !rs.OK() {
 		return nil, lynkapi.NewInternalServerError(rs.ErrorMessage())
+	} else if len(rs.Items) == 0 {
+		item.Meta = &inapi.Metadata{
+			Id:      inutil.SeqRandHexString(4, 8),
+			Created: time.Now().Unix(),
+		}
+
+		item.Domain = req.Item.Domain
 	} else if err := rs.Items[0].JsonDecode(&item); err != nil {
 		return nil, lynkapi.NewInternalServerError(err.Error())
 	} else {
