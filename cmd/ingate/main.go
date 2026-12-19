@@ -77,9 +77,17 @@ func main() {
 	os.MkdirAll(tlsCacheDir, 0750)
 
 	certManager = autocert.Manager{
-		Prompt:     autocert.AcceptTOS,
-		Cache:      autocert.DirCache(tlsCacheDir),
-		HostPolicy: autocert.HostWhitelist([]string{}...),
+		Prompt: autocert.AcceptTOS,
+		Cache:  autocert.DirCache(tlsCacheDir),
+		HostPolicy: func(_ context.Context, host string) error {
+			allow := tlsDomainAllowSet.Load()
+			if allow != nil {
+				if _, ok := (*allow)[strings.ToLower(host)]; ok {
+					return nil
+				}
+			}
+			return fmt.Errorf("acme/autocert: host %q not configured in HostWhitelist", host)
+		},
 	}
 
 	{
@@ -148,7 +156,6 @@ func main() {
 				err != http.ErrServerClosed {
 				slog.Error("https server quit : " + err.Error())
 			}
-			tlsDomainCache = nil
 		}, func() {
 			serverShutdown(httpsServer, "https")
 		})
@@ -436,7 +443,8 @@ var (
 
 	tlsCacheDir = prefix + "/var/" + appName + "_tls_cache"
 
-	tlsDomainCache = []string{}
+	tlsDomainCache    = []string{}
+	tlsDomainAllowSet atomic.Pointer[map[string]struct{}]
 
 	httpServer  *http.Server
 	httpsServer *http.Server
@@ -808,18 +816,19 @@ func configRefresh(domains []*inapi.GatewayIngressDeploy) error {
 		// domainFresh.
 		domainEntry.mergeLocalRoutes(domain)
 
-		//
-		if len(domainEntry.Routes) == 0 {
-			continue
+		// Sort routes under domainEntry.mu so concurrent DomainEntry.lookup()
+		// never races with in-place sort.Slice.
+		domainEntry.mu.Lock()
+		routeCount := len(domainEntry.Routes)
+		if routeCount > 1 {
+			sort.Slice(domainEntry.Routes, func(i, j int) bool {
+				return strings.Compare(domainEntry.Routes[i].Path, domainEntry.Routes[j].Path) > 0
+			})
 		}
+		domainEntry.mu.Unlock()
 
-		// locations
-		sort.Slice(domainEntry.Routes, func(i, j int) bool {
-			return strings.Compare(domainEntry.Routes[i].Path, domainEntry.Routes[j].Path) > 0
-		})
-
-		if domain.LetsencryptEnable && !slices.Contains(tlsDomainSet, domain.Domain) {
-			tlsDomainSet = append(tlsDomainSet, domain.Domain)
+		if routeCount == 0 {
+			continue
 		}
 
 		if !added {
@@ -858,12 +867,24 @@ func configRefresh(domains []*inapi.GatewayIngressDeploy) error {
 		cfg.Domains = newDomains
 	}
 
+	// Build the TLS allowlist from the full active domain index (including
+	// unmodified domains on incremental refreshes and TOML-owned domains).
+	for name, entry := range cfg.indexDomains {
+		if entry != nil && entry.Domain != nil && entry.Domain.LetsencryptEnable {
+			tlsDomainSet = append(tlsDomainSet, strings.ToLower(name))
+		}
+	}
+	slices.Sort(tlsDomainSet)
+
 	cfg.mu.Unlock()
 
 	if cfg.Server.HttpsPort > 0 &&
 		!slices.Equal(tlsDomainCache, tlsDomainSet) {
-		//
-		certManager.HostPolicy = autocert.HostWhitelist(tlsDomainSet...)
+		allow := make(map[string]struct{}, len(tlsDomainSet))
+		for _, d := range tlsDomainSet {
+			allow[d] = struct{}{}
+		}
+		tlsDomainAllowSet.Store(&allow)
 		tlsDomainCache = tlsDomainSet
 		slog.Info(fmt.Sprintf("tls refresh %d, domains %s",
 			len(tlsDomainSet), strings.Join(tlsDomainSet, ",")))
