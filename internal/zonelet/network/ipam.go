@@ -329,6 +329,7 @@ func (nm *NetworkManager) RefreshHostNetwork(zone string, host *inapi.Host) (boo
 		}
 	}
 
+	created := hostNet == nil
 	if hostNet == nil {
 
 		for n := uint32(inapi.VpcAllocMin); n <= uint32(inapi.VpcAllocMax); n++ {
@@ -361,11 +362,18 @@ func (nm *NetworkManager) RefreshHostNetwork(zone string, host *inapi.Host) (boo
 	host.Deploy.VpcBridgeIp = inetutil.Uint32ToIpv4(hostNet.Bridge)
 	host.Deploy.VpcInstanceCidr = inetutil.Uint32ToIpv4(hostNet.Instance) + "/24"
 
+	prevPeer := hostNet.Peer
 	if inetutil.BytesToUint32(peerIp) != hostNet.Peer {
 		hostNet.Peer = inetutil.BytesToUint32(peerIp)
 	}
 
 	if err := nm.flush(); err != nil {
+		if created {
+			delete(nm.Map.VpcBridgeHost, hostNet.Bridge)
+			delete(nm.Hosts, host.Id)
+		} else {
+			hostNet.Peer = prevPeer
+		}
 		return false, err
 	}
 
@@ -420,6 +428,7 @@ func (nm *NetworkManager) AllocHostSubNetwork(
 		nm.Map.VpcInstance[ipn] = insRepId
 
 		if err := nm.flush(); err != nil {
+			delete(nm.Map.VpcInstance, ipn)
 			return ""
 		}
 		return inetutil.Uint32ToIpv4(ipn)
@@ -428,17 +437,58 @@ func (nm *NetworkManager) AllocHostSubNetwork(
 	return ""
 }
 
+// ReclaimInstances releases VPC IPs belonging to replicas no longer present
+// in activeRepIds (e.g., deleted or expired instances), preventing permanent
+// /24 subnet exhaustion.
+func (nm *NetworkManager) ReclaimInstances(activeRepIds map[string]struct{}) error {
+	nm.mu.Lock()
+	defer nm.mu.Unlock()
+
+	if !nm.ready || nm.Map == nil || len(nm.Map.VpcInstance) == 0 {
+		return nil
+	}
+
+	removed := map[uint32]string{}
+	for ipn, id := range nm.Map.VpcInstance {
+		if _, alive := activeRepIds[id]; !alive {
+			removed[ipn] = id
+		}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+
+	for ipn := range removed {
+		delete(nm.Map.VpcInstance, ipn)
+	}
+	if err := nm.flush(); err != nil {
+		for ipn, id := range removed {
+			nm.Map.VpcInstance[ipn] = id
+		}
+		return err
+	}
+	return nil
+}
+
 func (nm *NetworkManager) flush() error {
 
 	if nm.Map == nil {
 		nm.Map = &inapi.ZoneNetworkMap{}
 	}
 
+	prevUpdated := nm.Map.Updated
+	prevRevision := nm.Map.Revision
 	nm.Map.Updated = time.Now().Unix()
 	nm.Map.Revision += 1
 
 	key := inapi.NsZoneletNetworkIPAM(nm.zoneName)
-	if rs := data.Zonelet.NewWriter(key, nm.Map).Exec(); !rs.OK() {
+	w := data.Zonelet.NewWriter(key, nm.Map)
+	if nm.Version > 0 {
+		w.SetPrevVersion(nm.Version)
+	}
+	if rs := w.Exec(); !rs.OK() {
+		nm.Map.Updated = prevUpdated
+		nm.Map.Revision = prevRevision
 		return fmt.Errorf("[NetworkManager.flush] write: %s", rs.ErrorMessage())
 	} else {
 		nm.Version = rs.Item().Meta.Version

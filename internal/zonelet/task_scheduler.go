@@ -156,6 +156,23 @@ func schedulerRefresh(forceRefresh bool) error {
 		if err := gAppInstanceSet.Refresh(); err != nil {
 			return err
 		}
+		if zoneNetMgr.IsReady() {
+			activeRepIds := map[string]struct{}{}
+			gAppInstanceSet.Iter(func(app *appInstanceEntry) bool {
+				if app == nil || app.Value == nil || app.Value.Deploy == nil {
+					return true
+				}
+				for _, rep := range app.Value.Deploy.Replicas {
+					if rep != nil {
+						activeRepIds[fmt.Sprintf("%s_%d", app.Value.InstanceName(), rep.Id)] = struct{}{}
+					}
+				}
+				return true
+			})
+			if err := zoneNetMgr.ReclaimInstances(activeRepIds); err != nil {
+				slog.Warn("scheduler IPAM reclaim failed", "err", err.Error())
+			}
+		}
 	}
 
 	gAppInstanceSet.Iter(func(app *appInstanceEntry) bool {
