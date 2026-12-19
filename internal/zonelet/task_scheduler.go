@@ -33,6 +33,9 @@ import (
 var (
 	lastRefreshed int64 = 0
 	forceFreshTTL int64 = 1800
+
+	schedFailBackoff    = map[string]int64{}
+	schedFailBackoffSec = int64(15)
 )
 
 func schedulerRefresh(forceRefresh bool) error {
@@ -91,7 +94,9 @@ func schedulerRefresh(forceRefresh bool) error {
 
 		instanceMap = []*appInstanceEntry{}
 
-		activeInstance *appInstanceEntry
+		pendingInstances []*appInstanceEntry
+
+		nowSec = time.Now().Unix()
 	)
 
 	{
@@ -163,17 +168,17 @@ func schedulerRefresh(forceRefresh bool) error {
 			return true
 		}
 
-		if activeInstance == nil {
-			if len(app.Value.Deploy.Replicas) < int(app.Value.Deploy.ReplicaCap) {
-				activeInstance = app
-			} else {
-				for _, rep := range app.Value.Deploy.Replicas {
-					if rep.HostId == "" {
-						activeInstance = app
-						break
-					}
+		needsSched := len(app.Value.Deploy.Replicas) < int(app.Value.Deploy.ReplicaCap)
+		if !needsSched {
+			for _, rep := range app.Value.Deploy.Replicas {
+				if rep.HostId == "" {
+					needsSched = true
+					break
 				}
 			}
+		}
+		if needsSched && nowSec >= schedFailBackoff[app.Value.InstanceName()] {
+			pendingInstances = append(pendingInstances, app)
 		}
 
 		for _, rep := range app.Value.Deploy.Replicas {
@@ -391,7 +396,7 @@ func schedulerRefresh(forceRefresh bool) error {
 		}
 	}
 
-	if activeInstance == nil && gHostOperateSet.Len() > 0 {
+	if len(pendingInstances) == 0 && gHostOperateSet.Len() > 0 {
 		return nil
 	}
 
@@ -400,38 +405,45 @@ func schedulerRefresh(forceRefresh bool) error {
 		schedHosts     = map[string]*scheduler.ScheduleHostItem{}
 	)
 
+	hostDownSec := config.Config.Alerts.HostDownSec()
+
 	gHostSet.Iter(func(kvHost *inapi.KvEntry) bool {
 
 		host := kvHost.Value.(*inapi.Host)
-		if hostStatus, ok := status.Zonelet_HostStatusSet.Load(host.Id); !ok {
-			return true
-		} else {
-			host.Status = hostStatus.(*inapi.HostStatus)
-		}
-
-		if host.Status.CpuCores <= 0 ||
-			host.Status.MemTotal <= 0 ||
-			host.Status.DiskTotalBytes <= 0 {
+		hostStatusVal, ok := status.Zonelet_HostStatusSet.Load(host.Id)
+		if !ok {
 			return true
 		}
+		hs, ok := hostStatusVal.(*inapi.HostStatus)
+		if !ok || hs == nil {
+			return true
+		}
+		// Exclude dead/offline hosts whose last status report is stale.
+		if hs.Updated <= 0 || nowSec-hs.Updated > hostDownSec {
+			return true
+		}
 
-		host.Operate = &inapi.HostOperate{}
+		if hs.CpuCores <= 0 ||
+			hs.MemTotal <= 0 ||
+			hs.DiskTotalBytes <= 0 {
+			return true
+		}
 
 		schedHostItem := &scheduler.ScheduleHostItem{
 			Id:       host.Id,
 			OpAction: []string{inapi.HostSetupStart},
 
-			CpuTotal: int64(host.Status.CpuCores) * 1000,
-			CpuUsed:  hostCpuUsedMc(host.Status),
+			CpuTotal: int64(hs.CpuCores) * 1000,
+			CpuUsed:  hostCpuUsedMc(hs),
 
-			MemTotal: host.Status.MemTotal,
-			MemUsed:  host.Status.MemUsed,
+			MemTotal: hs.MemTotal,
+			MemUsed:  hs.MemUsed,
 
 			Volumes: []*scheduler.ScheduleHostVolume{
 				{
 					Name:  "default",
-					Total: host.Status.DiskTotalBytes,
-					Used:  host.Status.DiskTotalBytes - host.Status.DiskFreeBytes,
+					Total: hs.DiskTotalBytes,
+					Used:  hs.DiskTotalBytes - hs.DiskFreeBytes,
 				},
 			},
 		}
@@ -470,14 +482,15 @@ func schedulerRefresh(forceRefresh bool) error {
 		gHostOperateSet.Store(host.Id, nil, hostOp)
 	}
 
-	if activeInstance == nil {
+	if len(pendingInstances) == 0 {
 		return nil
 	}
 
 	sched := scheduler.NewScheduler()
 
-	// Schedule replicas for each instance
-	for _, app := range []*appInstanceEntry{activeInstance} {
+	// Schedule pending instances; back off failed instances instead of blocking
+	// subsequent schedulable instances at the head of the queue.
+	for _, app := range pendingInstances {
 		// Determine replica capacity (default 1, max AppReplicaCapMax)
 		rc := app.Value.Deploy.ReplicaCap
 		app.Value.Deploy.ReplicaCap = max(1, min(inapi.AppReplicaCapMax, rc))
@@ -494,6 +507,7 @@ func schedulerRefresh(forceRefresh bool) error {
 			app.Value.Deploy.Replicas = append(app.Value.Deploy.Replicas, newReplica)
 		}
 
+		scheduledAny := false
 		// Schedule replicas
 		for _, rep := range app.Value.Deploy.Replicas {
 			if rep.HostId != "" {
@@ -521,10 +535,12 @@ func schedulerRefresh(forceRefresh bool) error {
 					"instance_name", app.Value.InstanceName(),
 					"sched-hosts", len(schedResources.Hosts),
 					"err", err.Error())
+				schedFailBackoff[app.Value.InstanceName()] = nowSec + schedFailBackoffSec
 				schedStage.SetFailed(err.Error())
 				schedStage.Revision = rev
 				if ferr := gAppInstanceSet.Flush(app); ferr != nil {
-					return ferr
+					slog.Warn("scheduler failed stage flush error",
+						"instance_name", app.Value.InstanceName(), "err", ferr.Error())
 				}
 				break
 			}
@@ -532,13 +548,17 @@ func schedulerRefresh(forceRefresh bool) error {
 			if hit == nil {
 				slog.Warn("scheduler no host fit",
 					"instance_name", app.Value.InstanceName())
+				schedFailBackoff[app.Value.InstanceName()] = nowSec + schedFailBackoffSec
 				schedStage.SetFailed("no host fit")
 				schedStage.Revision = rev
 				if ferr := gAppInstanceSet.Flush(app); ferr != nil {
-					return ferr
+					slog.Warn("scheduler failed stage flush error",
+						"instance_name", app.Value.InstanceName(), "err", ferr.Error())
 				}
 				break
 			}
+			delete(schedFailBackoff, app.Value.InstanceName())
+			scheduledAny = true
 
 			schedStage.Child(inapi.AppDeployStageNameHostFit, inapi.AppStageOwnerZonelet).
 				SetInstant("")
@@ -635,6 +655,9 @@ func schedulerRefresh(forceRefresh bool) error {
 				kvHost.Meta = rs.Item().Meta
 			}
 
+			break
+		}
+		if scheduledAny {
 			break
 		}
 	}
