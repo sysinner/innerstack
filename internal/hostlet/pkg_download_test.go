@@ -15,11 +15,18 @@
 package hostlet
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
+	"github.com/sysinner/innerstack/v2/internal/pkgbuild"
 	"github.com/sysinner/innerstack/v2/pkg/inapi"
 )
 
@@ -191,6 +198,172 @@ func TestResolvePackage(t *testing.T) {
 
 			if !reflect.DeepEqual(tried, tt.wantTried) {
 				t.Errorf("queried candidates = %v, want %v", tried, tt.wantTried)
+			}
+		})
+	}
+}
+
+func writeTestIPK(t *testing.T, ipkPath string) {
+	t.Helper()
+
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	entries := []struct {
+		name     string
+		typeflag byte
+		mode     int64
+		body     string
+	}{
+		{name: ".", typeflag: tar.TypeDir, mode: 0755},
+		{name: "bin/", typeflag: tar.TypeDir, mode: 0755},
+		{name: "bin/app", typeflag: tar.TypeReg, mode: 0755, body: "hello"},
+	}
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: e.typeflag,
+			Mode:     e.mode,
+			Size:     int64(len(e.body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %s: %v", e.name, err)
+		}
+		if e.body != "" {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("write tar body %s: %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+
+	header, err := json.Marshal(&inapi.Package{
+		Metadata: &inapi.PackageMetadata{Name: "testapp", Version: "1.0.0"},
+		Release:  &inapi.PackageRelease{Version: "1.0.0", Os: "linux", Arch: "amd64"},
+	})
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+
+	f, err := os.Create(ipkPath)
+	if err != nil {
+		t.Fatalf("create ipk: %v", err)
+	}
+	defer f.Close()
+	if _, err := f.Write([]byte(pkgbuild.PackageMagic)); err != nil {
+		t.Fatalf("write magic: %v", err)
+	}
+	if err := binary.Write(f, binary.LittleEndian, uint32(len(header))); err != nil {
+		t.Fatalf("write header len: %v", err)
+	}
+	if _, err := f.Write(header); err != nil {
+		t.Fatalf("write header: %v", err)
+	}
+	if _, err := f.Write(tarBuf.Bytes()); err != nil {
+		t.Fatalf("write tar data: %v", err)
+	}
+}
+
+func TestExtractPackageAtomicallyPermissions(t *testing.T) {
+	base := t.TempDir()
+	ipkPath := filepath.Join(base, "testapp_1.0.0_linux_amd64.ipk")
+	writeTestIPK(t, ipkPath)
+
+	installPath := filepath.Join(base, "install", "testapp_1.0.0_linux_amd64")
+	if err := os.MkdirAll(filepath.Dir(installPath), 0755); err != nil {
+		t.Fatalf("mkdir parent: %v", err)
+	}
+
+	if err := extractPackageAtomically(ipkPath, installPath); err != nil {
+		t.Fatalf("first extractPackageAtomically() error: %v", err)
+	}
+
+	info, err := os.Stat(installPath)
+	if err != nil {
+		t.Fatalf("stat installPath: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0755 {
+		t.Errorf("installPath mode = %o, want 0755", got)
+	}
+	gotBody, err := os.ReadFile(filepath.Join(installPath, "bin", "app"))
+	if err != nil {
+		t.Fatalf("read bin/app: %v", err)
+	}
+	if string(gotBody) != "hello" {
+		t.Errorf("bin/app = %q, want %q", gotBody, "hello")
+	}
+
+	// Simulate a second concurrent publish targeting the existing install dir.
+	if err := extractPackageAtomically(ipkPath, installPath); err != nil {
+		t.Fatalf("second extractPackageAtomically() error: %v", err)
+	}
+	info, err = os.Stat(installPath)
+	if err != nil {
+		t.Fatalf("stat installPath after second call: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0755 {
+		t.Errorf("installPath mode after second call = %o, want 0755", got)
+	}
+}
+
+func TestEnsurePackageDirMode(t *testing.T) {
+	tests := []struct {
+		name     string
+		setup    func(t *testing.T) string
+		wantErr  bool
+		wantMode os.FileMode
+	}{
+		{
+			name: "repairs 0700 directory",
+			setup: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "pkg-0700")
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatalf("mkdir 0700: %v", err)
+				}
+				return dir
+			},
+			wantMode: 0755,
+		},
+		{
+			name: "keeps 0755 directory",
+			setup: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "pkg-0755")
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatalf("mkdir 0755: %v", err)
+				}
+				return dir
+			},
+			wantMode: 0755,
+		},
+		{
+			name: "missing path returns error",
+			setup: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "does-not-exist")
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target := tt.setup(t)
+			err := ensurePackageDirMode(target)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ensurePackageDirMode(%s) expected error, got nil", target)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ensurePackageDirMode(%s) unexpected error: %v", target, err)
+			}
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatalf("stat %s: %v", target, err)
+			}
+			if got := info.Mode().Perm(); got != tt.wantMode {
+				t.Errorf("mode = %o, want %o", got, tt.wantMode)
 			}
 		})
 	}

@@ -138,6 +138,9 @@ func PackageDownload(pkgRef *inapi.AppSpecPackage) (string, error) {
 
 	// Check if already extracted (idempotent)
 	if _, err := os.Stat(installPath); err == nil {
+		if err := ensurePackageDirMode(installPath); err != nil {
+			return "", fmt.Errorf("[PackageDownload] failed to ensure install dir permissions: %w", err)
+		}
 		slog.Info("package already downloaded and extracted",
 			"package_id", pkgId,
 			"install_path", installPath)
@@ -217,21 +220,8 @@ func PackageDownload(pkgRef *inapi.AppSpecPackage) (string, error) {
 		"package_id", pkgId,
 		"ipk_file", ipkFile)
 
-	// Extract atomically via a sibling staging directory so a partial/failed
-	// extraction never leaves a poisoned installPath on disk.
-	tmpInstall, err := os.MkdirTemp(path.Dir(installPath), path.Base(installPath)+".tmp.*")
-	if err != nil {
-		return "", fmt.Errorf("[PackageDownload] failed to create staging dir: %w", err)
-	}
-	if err := pkgbuild.Extract(ipkFile, tmpInstall); err != nil {
-		_ = os.RemoveAll(tmpInstall)
-		return "", fmt.Errorf("[PackageDownload] failed to extract package: %w", err)
-	}
-	if err := os.Rename(tmpInstall, installPath); err != nil {
-		_ = os.RemoveAll(tmpInstall)
-		if _, statErr := os.Stat(installPath); statErr != nil {
-			return "", fmt.Errorf("[PackageDownload] failed to publish install dir: %w", err)
-		}
+	if err := extractPackageAtomically(ipkFile, installPath); err != nil {
+		return "", err
 	}
 
 	slog.Info("package ready",
@@ -239,6 +229,46 @@ func PackageDownload(pkgRef *inapi.AppSpecPackage) (string, error) {
 		"install_path", installPath)
 
 	return installPath, nil
+}
+
+// ensurePackageDirMode repairs restrictive permissions (e.g. 0700 left behind
+// by os.MkdirTemp in earlier releases) so read-only bind mounts remain readable
+// by non-root container users.
+func ensurePackageDirMode(installPath string) error {
+	info, err := os.Stat(installPath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() && info.Mode().Perm()&0555 != 0555 {
+		return os.Chmod(installPath, 0755)
+	}
+	return nil
+}
+
+// extractPackageAtomically extracts ipkFile into a sibling staging directory
+// and renames it to installPath so partial extractions never poison disk state.
+func extractPackageAtomically(ipkFile, installPath string) error {
+	tmpInstall, err := os.MkdirTemp(path.Dir(installPath), path.Base(installPath)+".tmp.*")
+	if err != nil {
+		return fmt.Errorf("[PackageDownload] failed to create staging dir: %w", err)
+	}
+	// os.MkdirTemp creates directories with mode 0700; widen before publishing so
+	// non-root container tasks can traverse the read-only bind mount.
+	if err := os.Chmod(tmpInstall, 0755); err != nil {
+		_ = os.RemoveAll(tmpInstall)
+		return fmt.Errorf("[PackageDownload] failed to chmod staging dir: %w", err)
+	}
+	if err := pkgbuild.Extract(ipkFile, tmpInstall); err != nil {
+		_ = os.RemoveAll(tmpInstall)
+		return fmt.Errorf("[PackageDownload] failed to extract package: %w", err)
+	}
+	if err := os.Rename(tmpInstall, installPath); err != nil {
+		_ = os.RemoveAll(tmpInstall)
+		if statErr := ensurePackageDirMode(installPath); statErr != nil {
+			return fmt.Errorf("[PackageDownload] failed to publish install dir: %w", err)
+		}
+	}
+	return nil
 }
 
 // packageLister mirrors inapi.ZoneServiceClient.PackageList (without the gRPC
